@@ -2,7 +2,7 @@ using ExileCore2;
 using ExileCore2.PoEMemory.Components;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Enums;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using ItemFilterLibrary;
 using System;
 using System.Collections;

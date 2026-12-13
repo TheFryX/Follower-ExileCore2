@@ -2,7 +2,7 @@ using RectangleF = ExileCore2.Shared.RectangleF;
 using FollowerInternals;
 using ExileCore2.Shared.Nodes;
 using ExileCore2.Shared.Interfaces;
-using ImGuiNET;
+using Hexa.NET.ImGui;
 using System.Numerics;
 using ExileCore2;
 using ExileCore2.PoEMemory.Components;
@@ -163,8 +163,6 @@ private Random random = new Random();
 
     
 
-    private int _numRows, _numCols;
-    private byte[,] _tiles;
 
     public override bool Initialise()
     {
@@ -216,7 +214,7 @@ private Random random = new Random();
             ignoredCells = Settings.TpTrade.TradeDumpIgnoredCells;
         }
 
-        ImGui.BeginChild("##FollowerTradeDumpIgnoredCellsMain", new Vector2(ImGui.GetContentRegionAvail().X, 204f), ImGuiChildFlags.Border,
+        ImGui.BeginChild("##FollowerTradeDumpIgnoredCellsMain", new Vector2(ImGui.GetContentRegionAvail().X, 204f), ImGuiChildFlags.Borders,
             ImGuiWindowFlags.NoScrollWithMouse);
 
         for (var y = 0; y < InventoryGridIgnoreHelper.Rows; y++)
@@ -325,50 +323,6 @@ private Random random = new Random();
                 _areaTransitions.Add(transition.Id, transition);
         }
 
-
-        var terrain = GameController.IngameState.Data.Terrain;
-        var terrainBytes = GameController.Memory.ReadBytes(terrain.LayerMelee.First, terrain.LayerMelee.Size);
-        _numCols = (int)(terrain.NumCols - 1) * 23;
-        _numRows = (int)(terrain.NumRows - 1) * 23;
-        if ((_numCols & 1) > 0)
-            _numCols++;
-
-        _tiles = new byte[_numCols, _numRows];
-        int dataIndex = 0;
-        for (int y = 0; y < _numRows; y++)
-        {
-            for (int x = 0; x < _numCols; x += 2)
-            {
-                var b = terrainBytes[dataIndex + (x >> 1)];
-                _tiles[x, y] = (byte)((b & 0xf) > 0 ? 1 : 255);
-                _tiles[x + 1, y] = (byte)((b >> 4) > 0 ? 1 : 255);
-            }
-            dataIndex += terrain.BytesPerRow;
-        }
-
-        terrainBytes = GameController.Memory.ReadBytes(terrain.LayerRanged.First, terrain.LayerRanged.Size);
-        _numCols = (int)(terrain.NumCols - 1) * 23;
-        _numRows = (int)(terrain.NumRows - 1) * 23;
-        if ((_numCols & 1) > 0)
-            _numCols++;
-        dataIndex = 0;
-        for (int y = 0; y < _numRows; y++)
-        {
-            for (int x = 0; x < _numCols; x += 2)
-            {
-                var b = terrainBytes[dataIndex + (x >> 1)];
-
-                var current = _tiles[x, y];
-                if (current == 255)
-                    _tiles[x, y] = (byte)((b & 0xf) > 3 ? 2 : 255);
-                current = _tiles[x + 1, y];
-                if (current == 255)
-                    _tiles[x + 1, y] = (byte)((b >> 4) > 3 ? 2 : 255);
-            }
-            dataIndex += terrain.BytesPerRow;
-        }
-
-
         if (Settings.Debug.DebugGeneratePngOnAreaChange.Value)
             GeneratePNG();
     }
@@ -376,38 +330,42 @@ private Random random = new Random();
     public void GeneratePNG()
     {
         using var __profileScope = ProfileScope("Follower.AreaChange.GeneratePNG");
-        using (var img = new Bitmap(_numCols, _numRows))
+        var terrain = GameController.IngameState.Data.Terrain;
+        var width = ((long)terrain.NumCols - 1) * 23;
+        var height = ((long)terrain.NumRows - 1) * 23;
+        width += width & 1;
+        var stride = terrain.BytesPerRow;
+        if (width <= 0 || height <= 0 || width / 2 > stride || width > int.MaxValue / height)
+            return;
+
+        var length = (height - 1) * stride + width / 2;
+        var melee = terrain.LayerMelee;
+        var ranged = terrain.LayerRanged;
+        if (length > int.MaxValue || melee.First == 0 || ranged.First == 0 ||
+            melee.ElementCount<byte>() < length || ranged.ElementCount<byte>() < length)
+            return;
+
+        var meleeBytes = GameController.Memory.ReadBytes(melee.First, (int)length);
+        var rangedBytes = GameController.Memory.ReadBytes(ranged.First, (int)length);
+        if (meleeBytes == null || rangedBytes == null || meleeBytes.Length < length || rangedBytes.Length < length)
+            return;
+
+        using var image = new Bitmap((int)width, (int)height);
+        for (int y = 0; y < height; y++)
         {
-            for (int x = 0; x < _numCols; x++)
-                for (int y = 0; y < _numRows; y++)
-                {
-                    try
-                    {
-                        var color = System.Drawing.Color.Black;
-                        switch (_tiles[x, y])
-                        {
-                            case 1:
-                                color = System.Drawing.Color.White;
-                                break;
-                            case 2:
-                                color = System.Drawing.Color.Gray;
-                                break;
-                            case 255:
-                                color = System.Drawing.Color.Black;
-                                break;
-                        }
-                        img.SetPixel(x, y, color);
-                    }
-                    catch (Exception e)
-                    {
-                        Console.WriteLine(e);
-                    }
-                }
-            img.Save("output.png");
+            for (int x = 0; x < width; x++)
+            {
+                int index = y * stride + (x >> 1);
+                int shift = (x & 1) * 4;
+                int meleeValue = (meleeBytes[index] >> shift) & 0xf;
+                int rangedValue = (rangedBytes[index] >> shift) & 0xf;
+                var color = meleeValue > 0 ? Color.White : rangedValue > 3 ? Color.Gray : Color.Black;
+                image.SetPixel(x, y, color);
+            }
         }
+
+        image.Save("output.png");
     }
-
-
 
     private int SafeBotInputFrequencyMs()
     {
