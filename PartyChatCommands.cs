@@ -1,405 +1,165 @@
 using System;
 using System.Collections.Generic;
+using ExileCore2.PoEMemory;
+using System.Text.RegularExpressions;
 
 namespace Follower
 {
     internal sealed class PartyChatCommands
     {
-        private const int MaxNewChatLinesPerScan = 3;
-        private const int FallbackScanMs = 3000;
-        private const int MinPollMs = 1000;
-        private const int ArmDelayMs = 2500;
-
+        // Both ChatBox properties return address 0 on the current PoE2 build.
+        // This is the row container behind IngameUi.ChatMessages, oldest first.
+        private static readonly int[] MessagePath = { 1, 2, 1 };
+        private const int MaxBatch = 64;
         private readonly Follower _plugin;
-        private DateTime _lastScan = DateTime.UtcNow.AddSeconds(-5);
-        private DateTime _lastFallbackScan = DateTime.UtcNow.AddSeconds(-5);
-        private DateTime _armAt = DateTime.MinValue;
-        private bool _initialized;
-        private bool _armed;
-        private bool _wasEnabled;
-        private long _lastSeenTotal = -1;
-        private string _lastSeenLatestKey = string.Empty;
+        private long _nextPoll;
+        private string _leader;
+        private long _container;
+        private int _count;
+        private long _tail;
+        private string _tailText;
 
         public PartyChatCommands(Follower plugin)
         {
             _plugin = plugin;
         }
 
-        private dynamic UI => _plugin.GameController.IngameState?.IngameUi;
-
         public void Tick()
         {
+            var s = _plugin.Settings;
+            if (s?.Enable?.Value != true || s.PartyChatLeaderCommands.Enabled?.Value != true)
+            {
+                _container = 0;
+                _nextPoll = 0;
+                return;
+            }
+
+            var now = Environment.TickCount64;
+            if (now < _nextPoll)
+                return;
+            // Do not execute a backlog after a long loading screen.
+            if (_nextPoll != 0 && now - _nextPoll > 5000)
+                _container = 0;
+            _nextPoll = now + Math.Clamp(s.PartyChatLeaderCommands.ChatCheckMs.Value, 50, 5000);
+
+            var leader = s.General.LeaderName?.Value?.Trim();
+            if (!string.Equals(_leader, leader, StringComparison.OrdinalIgnoreCase))
+            {
+                _container = 0;
+                _leader = leader;
+            }
+            if (string.IsNullOrEmpty(leader))
+                return;
+
             try
             {
-                var s = _plugin.Settings;
-                if (s == null || !(s.Enable?.Value ?? false))
-                {
-                    ResetScannerState();
-                    return;
-                }
-
-                if (!(s.PartyChatLeaderCommands.Enabled?.Value ?? false))
-                {
-                    ResetScannerState();
-                    return;
-                }
-
-                if (!_wasEnabled)
-                {
-                    ResetScannerState();
-                    _wasEnabled = true;
-                }
-
-                // This feature runs from Render(), so it must only touch cheap counters during normal frames.
-                // It ignores the existing chat backlog while arming. This prevents a stale "-p" message from
-                // disabling follow immediately after plugin reload or after the chat UI finishes populating.
-                var pollMs = Math.Max(MinPollMs, s.PartyChatLeaderCommands.PollMs.Value);
-                var now = DateTime.UtcNow;
-                if ((now - _lastScan).TotalMilliseconds < pollMs)
-                    return;
-                _lastScan = now;
-
-                var leaderName = (s.General.LeaderName?.Value ?? string.Empty).Trim();
-                if (string.IsNullOrWhiteSpace(leaderName))
-                    return;
-
-                dynamic chatBox = null;
-                try { chatBox = UI?.ChatPanel?.ChatBox; } catch { chatBox = null; }
-                if (chatBox == null)
-                    return;
-
-                var currentTotal = TotalMessageCountOf(chatBox);
-
-                if (!_initialized)
-                {
-                    _lastSeenTotal = currentTotal;
-                    _lastSeenLatestKey = string.Empty;
-                    _armAt = now.AddMilliseconds(ArmDelayMs);
-                    _initialized = true;
-                    _armed = false;
-                    return;
-                }
-
-                if (!_armed)
-                {
-                    // While arming, keep advancing the baseline but do not process any chat lines.
-                    // This absorbs already-visible history and late chat-buffer population.
-                    if (currentTotal >= 0)
-                        _lastSeenTotal = Math.Max(_lastSeenTotal, currentTotal);
-
-                    if (now < _armAt)
-                        return;
-
-                    _lastSeenTotal = currentTotal;
-                    _lastSeenLatestKey = string.Empty;
-                    if (currentTotal < 0)
-                    {
-                        var latestBaseline = ReadLatestChatEntry(chatBox, currentTotal);
-                        _lastSeenLatestKey = latestBaseline.Key;
-                    }
-                    _armed = true;
-                    return;
-                }
-
-                if (currentTotal >= 0 && _lastSeenTotal >= 0)
-                {
-                    if (currentTotal < _lastSeenTotal)
-                    {
-                        // Chat buffer was reset/rebuilt. Re-arm and ignore the fresh backlog.
-                        _lastSeenTotal = currentTotal;
-                        _armAt = now.AddMilliseconds(ArmDelayMs);
-                        _armed = false;
-                        return;
-                    }
-
-                    if (currentTotal == _lastSeenTotal)
-                        return;
-
-                    var delta = currentTotal - _lastSeenTotal;
-                    var linesToRead = (int)Math.Min(delta, MaxNewChatLinesPerScan);
-                    ProcessLatestChatLines(chatBox, linesToRead, currentTotal, leaderName);
-                    _lastSeenTotal = currentTotal;
-                    return;
-                }
-
-                // Compatibility fallback for API builds where TotalMessageCount is unavailable.
-                // It remains intentionally slow and only reads one latest visible line after arming.
-                if ((now - _lastFallbackScan).TotalMilliseconds < FallbackScanMs)
-                    return;
-                _lastFallbackScan = now;
-
-                var latest = ReadLatestChatEntry(chatBox, currentTotal);
-                if (latest.Text.Length == 0 || string.Equals(latest.Key, _lastSeenLatestKey, StringComparison.Ordinal))
-                    return;
-
-                _lastSeenLatestKey = latest.Key;
-                ProcessEntry(latest.Text, leaderName);
+                var panel = _plugin.GameController.IngameState?.IngameUi?.ChatPanel;
+                var list = panel?.GetChildFromIndices(MessagePath);
+                if (list != null && list.Address != 0)
+                    Scan(list, leader);
             }
             catch (Exception ex)
             {
-                try { _plugin.LogMessage("PartyChatCommands error: " + ex.Message, 5); } catch { }
+                _nextPoll = now + 2000;
+                _plugin.LogMessage("Party chat unavailable: " + ex.Message, 3);
             }
         }
 
-        private void ResetScannerState()
+        private void Scan(Element list, string leader)
         {
-            _initialized = false;
-            _armed = false;
-            _wasEnabled = false;
-            _lastSeenTotal = -1;
-            _lastSeenLatestKey = string.Empty;
-            _armAt = DateTime.MinValue;
-            _lastScan = DateTime.UtcNow.AddSeconds(-5);
-            _lastFallbackScan = DateTime.UtcNow.AddSeconds(-5);
-        }
-
-        private void ProcessLatestChatLines(dynamic chatBox, int linesToRead, long totalMessageCount, string leaderName)
-        {
-            if (linesToRead <= 0)
-                return;
-
-            dynamic messageElements = null;
-            try { messageElements = chatBox.MessageElements; } catch { messageElements = null; }
-
-            var count = CountOf(messageElements);
+            var count = checked((int)list.ChildCount);
             if (count <= 0)
+            {
+                if (_container != list.Address)
+                    Remember(list.Address, 0, 0, null);
+                return;
+            }
+
+            // Even at fixed capacity, the last row can change. On an idle poll
+            // read only that row, never the whole chat history.
+            var tail = list.GetChildAtIndex(count - 1);
+            if (tail == null || tail.Address == 0)
+                return;
+            var text = tail.TextNoTags;
+            if (string.IsNullOrWhiteSpace(text))
                 return;
 
-            // Read only the newest visible elements. Do not walk the whole chat history.
-            var start = Math.Max(0, count - Math.Min(linesToRead, MaxNewChatLinesPerScan));
-            for (var i = start; i < count; i++)
+            if (_container != list.Address || count < _count)
             {
-                dynamic node = null;
-                try { node = messageElements[i]; } catch { node = null; }
-                if (node == null)
-                    continue;
+                Remember(list.Address, count, tail.Address, text);
+                return;
+            }
+            if (_count == count && _tail == tail.Address && _tailText == text)
+                return;
 
-                var text = NormalizeText(TextOf(node));
-                if (string.IsNullOrWhiteSpace(text))
-                    continue;
+            int start = 0;
+            if (_count > 0)
+            {
+                // A rolling buffer shifts old rows left. Find the last consumed row.
+                for (int i = Math.Min(_count - 1, count - 2); i >= 0 && i >= count - MaxBatch - 1; --i)
+                {
+                    var previous = list.GetChildAtIndex(i);
+                    if (previous?.Address == _tail && previous.TextNoTags == _tailText)
+                    {
+                        start = i + 1;
+                        break;
+                    }
+                }
+                if (start == 0)
+                {
+                    // Unknown history after a rebuild. Do not replay old commands.
+                    Remember(list.Address, count, tail.Address, text);
+                    return;
+                }
+            }
 
-                var key = totalMessageCount.ToString() + ":" + IndexInParentOf(node, i).ToString() + ":" + text;
-                if (string.Equals(key, _lastSeenLatestKey, StringComparison.Ordinal))
-                    continue;
-
-                _lastSeenLatestKey = key;
-                ProcessEntry(text, leaderName);
+            for (int i = Math.Max(start, count - MaxBatch); i < count; ++i)
+            {
+                var row = i == count - 1 ? tail : list.GetChildAtIndex(i);
+                if (row == null || row.Address == 0)
+                    return;
+                var raw = i == count - 1 ? text : row.TextNoTags;
+                // Empty separators inside a burst must not block later messages.
+                Remember(list.Address, i + 1, row.Address, raw);
+                if (TryExtractPartyLeaderMessage(raw, leader, out var message))
+                    ProcessCommand(message, leader);
             }
         }
 
-        private void ProcessEntry(string text, string leaderName)
+        private void Remember(long container, int count, long address, string text)
+        {
+            _container = container;
+            _count = count;
+            _tail = address;
+            _tailText = text;
+        }
+
+        private void ProcessCommand(string message, string leader)
         {
             var s = _plugin.Settings;
+            var c = s.PartyChatLeaderCommands;
+            bool Is(string configured, string fallback) =>
+                string.Equals(message, string.IsNullOrWhiteSpace(configured) ? fallback : configured.Trim(),
+                    StringComparison.OrdinalIgnoreCase);
 
-            if (TryParseLeaderPluginPauseCommand(
-                    text,
-                    leaderName,
-                    s.PartyChatLeaderCommands.PausePluginCommand.Value,
-                    s.PartyChatLeaderCommands.ResumePluginCommand.Value,
-                    out var pluginEnabled,
-                    out var pluginCommandText))
-            {
-                _plugin.SetWholePluginPausedFromPartyChat(!pluginEnabled, leaderName, pluginCommandText);
+            if (Is(c.PausePluginCommand.Value, "-pp"))
+                _plugin.SetWholePluginPausedFromPartyChat(true, leader, message);
+            else if (Is(c.ResumePluginCommand.Value, "-ss"))
+                _plugin.SetWholePluginPausedFromPartyChat(false, leader, message);
+            else if (Is(c.ContinuePortalCommand.Value, "-c"))
+                _plugin.ForcePortalEntryFromPartyChat(leader, message);
+            else if (_plugin.IsWholePluginPausedByPartyChat)
                 return;
-            }
-
-            if (TryParseLeaderSimpleCommand(
-                    text,
-                    leaderName,
-                    s.PartyChatLeaderCommands.ContinuePortalCommand.Value,
-                    "-c",
-                    out var continueCommandText))
-            {
-                _plugin.ForcePortalEntryFromPartyChat(leaderName, continueCommandText);
-                return;
-            }
-
-            // When the leader paused the whole plugin with -pp, keep only this chat-command scanner alive.
-            // Ignore -d/-l/-ls/-p/-s until -ss or the force-portal command arrives.
-            if (_plugin.IsWholePluginPausedByPartyChat)
-                return;
-
-            if ((s.TpTrade.AutoDumpInventoryToTrade?.Value ?? false) &&
-                TryParseLeaderSimpleCommand(
-                    text,
-                    leaderName,
-                    s.PartyChatLeaderCommands.DumpInventoryCommand.Value,
-                    out var dumpCommandText))
-            {
-                _plugin.StartTradeInventoryDumpFromPartyChat(leaderName, dumpCommandText);
-                return;
-            }
-
-            if (TryParseLeaderPickUpCommand(
-                    text,
-                    leaderName,
-                    s.PartyChatLeaderCommands.PausePickUpCommand.Value,
-                    s.PartyChatLeaderCommands.StartPickUpCommand.Value,
-                    out var pickUpEnabled,
-                    out var pickUpCommandText))
-            {
-                _plugin.SetPickUpEnabledFromPartyChat(pickUpEnabled, leaderName, pickUpCommandText);
-                return;
-            }
-
-            if (TryParseLeaderCommand(
-                    text,
-                    leaderName,
-                    s.PartyChatLeaderCommands.StopCommand.Value,
-                    s.PartyChatLeaderCommands.StartCommand.Value,
-                    out var followEnabled,
-                    out var commandText))
-            {
-                _plugin.SetFollowEnabledFromPartyChat(followEnabled, leaderName, commandText);
-            }
-        }
-
-        private ChatEntry ReadLatestChatEntry(dynamic chatBox, long totalMessageCount)
-        {
-            dynamic messageElements = null;
-            try { messageElements = chatBox.MessageElements; } catch { messageElements = null; }
-
-            var count = CountOf(messageElements);
-            if (count <= 0)
-                return ChatEntry.Empty;
-
-            dynamic node = null;
-            try { node = messageElements[count - 1]; } catch { node = null; }
-            if (node == null)
-                return ChatEntry.Empty;
-
-            var text = NormalizeText(TextOf(node));
-            if (string.IsNullOrWhiteSpace(text))
-                return ChatEntry.Empty;
-
-            return new ChatEntry(IndexInParentOf(node, count - 1), totalMessageCount, text);
-        }
-
-        private static bool TryParseLeaderPluginPauseCommand(
-            string rawText,
-            string leaderName,
-            string pauseCommand,
-            string resumeCommand,
-            out bool pluginEnabled,
-            out string commandText)
-        {
-            return TryParseLeaderToggleCommand(
-                rawText,
-                leaderName,
-                pauseCommand,
-                resumeCommand,
-                "-pp",
-                "-ss",
-                out pluginEnabled,
-                out commandText);
-        }
-
-        private static bool TryParseLeaderCommand(
-            string rawText,
-            string leaderName,
-            string stopCommand,
-            string startCommand,
-            out bool followEnabled,
-            out string commandText)
-        {
-            return TryParseLeaderToggleCommand(
-                rawText,
-                leaderName,
-                stopCommand,
-                startCommand,
-                "-p",
-                "-s",
-                out followEnabled,
-                out commandText);
-        }
-
-        private static bool TryParseLeaderPickUpCommand(
-            string rawText,
-            string leaderName,
-            string pauseCommand,
-            string startCommand,
-            out bool pickUpEnabled,
-            out string commandText)
-        {
-            return TryParseLeaderToggleCommand(
-                rawText,
-                leaderName,
-                pauseCommand,
-                startCommand,
-                "-ls",
-                "-l",
-                out pickUpEnabled,
-                out commandText);
-        }
-
-        private static bool TryParseLeaderToggleCommand(
-            string rawText,
-            string leaderName,
-            string disableCommand,
-            string enableCommand,
-            string defaultDisableCommand,
-            string defaultEnableCommand,
-            out bool enabled,
-            out string commandText)
-        {
-            enabled = false;
-            commandText = string.Empty;
-
-            disableCommand = NormalizeCommandOrDefault(disableCommand, defaultDisableCommand);
-            enableCommand = NormalizeCommandOrDefault(enableCommand, defaultEnableCommand);
-
-            if (!TryExtractPartyLeaderMessage(rawText, leaderName, out var message))
-                return false;
-
-            if (string.Equals(message, disableCommand, StringComparison.OrdinalIgnoreCase))
-            {
-                enabled = false;
-                commandText = disableCommand;
-                return true;
-            }
-
-            if (string.Equals(message, enableCommand, StringComparison.OrdinalIgnoreCase))
-            {
-                enabled = true;
-                commandText = enableCommand;
-                return true;
-            }
-
-            return false;
-        }
-
-        private static string NormalizeCommandOrDefault(string command, string defaultCommand)
-        {
-            return string.IsNullOrWhiteSpace(command) ? defaultCommand : command.Trim();
-        }
-
-        private static bool TryParseLeaderSimpleCommand(
-            string rawText,
-            string leaderName,
-            string command,
-            out string commandText)
-        {
-            return TryParseLeaderSimpleCommand(rawText, leaderName, command, "-d", out commandText);
-        }
-
-        private static bool TryParseLeaderSimpleCommand(
-            string rawText,
-            string leaderName,
-            string command,
-            string defaultCommand,
-            out string commandText)
-        {
-            commandText = string.Empty;
-            command = string.IsNullOrWhiteSpace(command) ? defaultCommand : command.Trim();
-
-            if (!TryExtractPartyLeaderMessage(rawText, leaderName, out var message))
-                return false;
-
-            if (!string.Equals(message, command, StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            commandText = command;
-            return true;
+            else if (s.TpTrade.AutoDumpInventoryToTrade?.Value == true && Is(c.DumpInventoryCommand.Value, "-d"))
+                _plugin.StartTradeInventoryDumpFromPartyChat(leader, message);
+            else if (Is(c.PausePickUpCommand.Value, "-ls"))
+                _plugin.SetPickUpEnabledFromPartyChat(false, leader, message);
+            else if (Is(c.StartPickUpCommand.Value, "-l"))
+                _plugin.SetPickUpEnabledFromPartyChat(true, leader, message);
+            else if (Is(c.StopCommand.Value, "-p"))
+                _plugin.SetFollowEnabledFromPartyChat(false, leader, message);
+            else if (Is(c.StartCommand.Value, "-s"))
+                _plugin.SetFollowEnabledFromPartyChat(true, leader, message);
         }
 
         private static bool TryExtractPartyLeaderMessage(
@@ -416,35 +176,15 @@ namespace Follower
             if (string.IsNullOrWhiteSpace(text))
                 return false;
 
-            // Some chat layouts prepend timestamps before the channel marker. Keep the party marker and following text.
-            var percentIndex = text.IndexOf('%');
-            var firstColon = text.IndexOf(':');
-            if (percentIndex > 0 && (firstColon < 0 || percentIndex < firstColon))
-                text = text.Substring(percentIndex).Trim();
-
-            var isParty = false;
+            // Only strip a leading clock, never search another sender's message for a party marker.
+            text = Regex.Replace(text, @"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]|\d{1,2}:\d{2}(?::\d{2})?)\s*", "");
             if (text.StartsWith("%", StringComparison.Ordinal))
-            {
-                isParty = true;
                 text = text.Substring(1).TrimStart();
-            }
             else if (text.StartsWith("[Party]", StringComparison.OrdinalIgnoreCase))
-            {
-                isParty = true;
                 text = text.Substring("[Party]".Length).TrimStart();
-            }
-            else if (text.StartsWith("Party", StringComparison.OrdinalIgnoreCase))
-            {
-                var markerEnd = text.IndexOf(']');
-                if (markerEnd >= 0)
-                {
-                    isParty = true;
-                    text = text.Substring(markerEnd + 1).TrimStart();
-                }
-            }
-
-            // Leader commands are intentionally limited to party chat.
-            if (!isParty)
+            else if (text.StartsWith("Party]", StringComparison.OrdinalIgnoreCase))
+                text = text.Substring("Party]".Length).TrimStart();
+            else
                 return false;
 
             var colon = text.IndexOf(':');
@@ -456,33 +196,6 @@ namespace Follower
 
             return string.Equals(sender, leaderName, StringComparison.OrdinalIgnoreCase) &&
                    !string.IsNullOrWhiteSpace(message);
-        }
-
-        private static string TextOf(dynamic node)
-        {
-            try
-            {
-                string textNoTags = null;
-                try { textNoTags = (string)node.TextNoTags; } catch { }
-                if (!string.IsNullOrWhiteSpace(textNoTags)) return textNoTags;
-                return (string)node.Text;
-            }
-            catch { return null; }
-        }
-
-        private static int CountOf(dynamic collection)
-        {
-            try { return (int)collection.Count; } catch { return 0; }
-        }
-
-        private static int IndexInParentOf(dynamic node, int fallback)
-        {
-            try { return (int)node.IndexInParent; } catch { return fallback; }
-        }
-
-        private static long TotalMessageCountOf(dynamic chatBox)
-        {
-            try { return Convert.ToInt64(chatBox.TotalMessageCount); } catch { return -1; }
         }
 
         private static string NormalizeText(string text)
@@ -497,6 +210,7 @@ namespace Follower
         private static string StripSimpleTags(string text)
         {
             if (string.IsNullOrEmpty(text)) return string.Empty;
+            if (!text.Contains('<')) return text;
 
             var chars = new List<char>(text.Length);
             var insideTag = false;
@@ -519,24 +233,6 @@ namespace Follower
             }
 
             return new string(chars.ToArray());
-        }
-
-        private readonly struct ChatEntry
-        {
-            public static ChatEntry Empty => new ChatEntry(-1, -1, string.Empty);
-
-            public ChatEntry(int index, long totalMessageCount, string text)
-            {
-                Index = index;
-                TotalMessageCount = totalMessageCount;
-                Text = text ?? string.Empty;
-                Key = totalMessageCount.ToString() + ":" + index.ToString() + ":" + Text;
-            }
-
-            public int Index { get; }
-            public long TotalMessageCount { get; }
-            public string Text { get; }
-            public string Key { get; }
         }
     }
 }

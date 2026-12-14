@@ -130,7 +130,7 @@ public class PartyChatLeaderCommandSettings
     public TextNode PausePickUpCommand { get; set; } = new TextNode("-ls");
 
     [Menu("Command poll interval (ms)")]
-    public RangeNode<int> PollMs { get; set; } = new RangeNode<int>(1000, 1000, 5000);
+    public RangeNode<int> ChatCheckMs { get; set; } = new RangeNode<int>(150, 50, 5000);
 }
 
 [Submenu(CollapsedByDefault = true)]
