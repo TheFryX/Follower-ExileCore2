@@ -1,6 +1,5 @@
 using FollowerInternals;
 using System.Numerics;
-﻿using ExileCore2.Shared;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -35,7 +34,7 @@ namespace Follower
     {
         [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
         private static bool IsFinite(float v) => !(float.IsNaN(v) || float.IsInfinity(v));
-        private static bool IsPointReasonable(Vector2 pt)
+        internal static bool IsPointReasonable(Vector2 pt)
         {
             if (!IsFinite(pt.X) || !IsFinite(pt.Y)) return false;
             // very top-left and negative coordinates are suspicious
@@ -107,6 +106,10 @@ namespace Follower
             GetCursorPos(out var lpPoint);
             return lpPoint;
         }
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int key);
+        internal static bool LeftAlreadyDown() => (GetAsyncKeyState(1) & 0x8000) != 0;
 
         public static void LeftMouseDown()
         {
@@ -210,16 +213,22 @@ namespace Follower
             SetCursorPos((int)end.X, (int)end.Y);
         }
 
-        public static void SetCursorPosAndLeftClickHuman(Vector2 coords, int extraDelay)
+        public static void SetCursorPosAndLeftClickHuman(Vector2 coords, int extraDelay) =>
+            TryPlaceAndClick(coords, extraDelay);
+
+        internal static bool TryPlaceAndClick(Vector2 coords, int extraDelay)
         {
-            if (IsGuardLocked) return;
-            if (!IsPointReasonable(coords)) return;
-    
-            SetCursorPosition(coords);
+            if (IsGuardLocked || !IsPointReasonable(coords)) return false;
+            if (!SetCursorPos((int)coords.X, (int)coords.Y)) return false;
             if (extraDelay > 0) Thread.Sleep(MovementDelay + extraDelay);
+            if (IsGuardLocked) return false;
             LeftMouseDown();
-            if (extraDelay > 0) Thread.Sleep(MovementDelay + extraDelay);
-            LeftMouseUp();
+            try
+            {
+                if (extraDelay > 0) Thread.Sleep(MovementDelay + extraDelay);
+            }
+            finally { LeftMouseUp(); }
+            return true;
         }
 
         public static void SetCursorPos(Vector2 vec)

@@ -2,7 +2,7 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using ExileCore2.Shared.Nodes;
+using ExileCore2.PoEMemory;
 
 namespace Follower
 {
@@ -43,304 +43,124 @@ namespace Follower
 
 
 
-        public void CaptureHoverContextHotkey()
+        private string _lastInvite;
+        private long _lastAt;
+        private long _nextCapture;
+        private string _lastDecision;
+        private bool CaptureEnabled => _plugin.Settings.Debug.DebugAutoPartyHoverContextToTxt.Value;
+
+        public void CaptureHoverContextHotkey(string status, string mode)
         {
-            bool enabled = false;
-            try { enabled = _plugin.Settings.Debug.DebugAutoPartyHoverContextToTxt.Value; } catch { }
-            if (!enabled) return;
-
-            bool pressed = false;
-            try { pressed = _plugin.Settings.Debug.AutoPartyHoverContextDumpHotkey.PressedOnce(); } catch { }
-            if (!pressed) return;
-
-            CaptureHoverContextNow("hotkey");
-        }
-
-        private void CaptureHoverContextNow(string reason)
-        {
-            object ui = null;
-            try { ui = _plugin.GameController.IngameState?.IngameUi; } catch { }
-
-            int mouseScreenX = 0;
-            int mouseScreenY = 0;
-            try
+            if (!CaptureEnabled)
             {
-                var p = Mouse.GetCursorPosition();
-                mouseScreenX = p.X;
-                mouseScreenY = p.Y;
-            }
-            catch { }
-
-            float windowX = 0;
-            float windowY = 0;
-            try
-            {
-                dynamic wr = _plugin.GameController.Window.GetWindowRectangle();
-                windowX = Convert.ToSingle(wr.X, CultureInfo.InvariantCulture);
-                windowY = Convert.ToSingle(wr.Y, CultureInfo.InvariantCulture);
-            }
-            catch { }
-
-            float mouseClientX = mouseScreenX - windowX;
-            float mouseClientY = mouseScreenY - windowY;
-
-            int maxDepth = 8;
-            int childLimit = 300;
-            try { maxDepth = Math.Max(1, _plugin.Settings.Debug.AutoPartyHoverContextMaxDepth.Value); } catch { }
-            try { childLimit = Math.Max(5, _plugin.Settings.Debug.AutoPartyHoverContextChildLimit.Value); } catch { }
-
-            WriteLine("================================================================================");
-            WriteLine($"HOVER_CONTEXT_DUMP reason={reason} time={DateTime.Now:O}");
-            WriteLine($"Area={Safe(() => _plugin.GameController.Area.CurrentArea.Name)} PlayerAlive={Safe(() => _plugin.GameController.Player.IsAlive.ToString())}");
-            WriteLine($"MouseScreen=({mouseScreenX},{mouseScreenY}) WindowOffset=({windowX.ToString(CultureInfo.InvariantCulture)},{windowY.ToString(CultureInfo.InvariantCulture)}) MouseClient=({mouseClientX.ToString(CultureInfo.InvariantCulture)},{mouseClientY.ToString(CultureInfo.InvariantCulture)}) MaxDepth={maxDepth} ChildLimit={childLimit}");
-
-            DumpKnownHoverObjects(mouseClientX, mouseClientY, maxDepth, childLimit);
-
-            if (ui == null)
-            {
-                WriteLine("HOVER_CONTEXT no IngameUi");
+                _lastInvite = null;
                 return;
             }
-
-            WriteCompactNode("HoverContext:IngameUi", 0, "IngameUi", ui);
-
-            var hits = new System.Collections.Generic.List<HitPath>();
-            var stack = new System.Collections.Generic.List<PathNode>(64);
-            FindHitPaths(ui, "IngameUi", 0, maxDepth, childLimit, mouseClientX, mouseClientY, mouseScreenX, mouseScreenY, stack, hits);
-
-            WriteLine($"HOVER_CONTEXT hitCount={hits.Count}");
-            for (int i = 0; i < hits.Count; i++)
+            bool pressed = _plugin.Settings.Debug.AutoPartyHoverContextDumpHotkey.PressedOnce();
+            long now = Environment.TickCount64;
+            if (!pressed && now < _nextCapture) return;
+            _nextCapture = now + 300;
+            if (now - _lastAt > 15000) _lastInvite = null;
+            string snapshot = CaptureInvites(pressed, out bool hasInvite);
+            if (hasInvite)
             {
-                var hit = hits[i];
-                WriteLine($"HIT index={i} depth={hit.Depth} path={hit.Path} mode={hit.Mode}");
-                WriteCompactNode("HoverContext:hit", hit.Depth, hit.Path, hit.Node);
+                _lastInvite = snapshot;
+                _lastAt = now;
             }
+            if (!pressed) return;
+            var s = _plugin.Settings;
+            var line = new StringBuilder();
+            line.AppendLine($"INVITE_R9 {DateTime.Now:O} mode={mode} status={status}");
+            line.AppendLine($"Follow={s.General.IsFollowEnabled.Value} party={s.TpTrade.AutoAcceptParty.Value} trade={s.TpTrade.AutoAcceptTrade.Value} leaderSet={!string.IsNullOrWhiteSpace(s.General.LeaderName.Value)} partyWhenStopped={s.TpTrade.AcceptPartyWhenStopped.Value} sender=character");
+            line.AppendLine("Last decision: " + _lastDecision);
+            line.AppendLine(snapshot);
+            if (!hasInvite && _lastInvite != null && now - _lastAt <= 15000)
+                line.AppendLine($"PREVIOUS_INVITE age={now-_lastAt}ms").AppendLine(_lastInvite);
+            line.AppendLine("END_INVITE_R9");
+            WriteLine(line.ToString());
+            _plugin.LogMessage("Invites R9 · captured " + (hasInvite ? "visible invitation" : "panel status") + " in FollowerDebug", 3);
+        }
 
-            if (hits.Count > 0)
+        public void Decision(string status)
+        {
+            if (!CaptureEnabled && !ReactionEnabled) return;
+            _lastDecision = $"{DateTime.Now:HH:mm:ss.fff} {status}";
+            if (ReactionEnabled) WriteLine("DECISION " + _lastDecision);
+        }
+
+        private string CaptureInvites(bool pressed, out bool hasInvite)
+        {
+            hasInvite = false;
+            var sb = new StringBuilder(800);
+            var ui = _plugin.GameController.IngameState?.IngameUi;
+            if (ui == null) return "IngameUi unavailable";
+            bool seen = false;
+            int budget = 64;
+            void Visit(Element item, string path, int depth)
             {
-                hits.Sort((a, b) => b.Depth.CompareTo(a.Depth));
-                var deepest = hits[0];
-                WriteLine($"DEEPEST_HIT path={deepest.Path} depth={deepest.Depth} mode={deepest.Mode}");
-                DumpTreeLimited("HoverContext:deepest-subtree", deepest.Node, 0, maxDepth, deepest.Path, childLimit);
-
-                var top = GetTopLevelFromHit(deepest);
-                if (top.Node != null && !ReferenceEquals(top.Node, deepest.Node))
-                {
-                    WriteLine($"TOPLEVEL_FOR_DEEPEST path={top.Path}");
-                    DumpTreeLimited("HoverContext:toplevel-subtree", top.Node, 0, maxDepth, top.Path, childLimit);
-                }
-
-                var parent = GetParentFromHit(deepest);
-                if (parent.Node != null && !ReferenceEquals(parent.Node, deepest.Node))
-                {
-                    WriteLine($"PARENT_FOR_DEEPEST path={parent.Path}");
-                    DumpTreeLimited("HoverContext:parent-subtree", parent.Node, 0, Math.Min(maxDepth, 6), parent.Path, childLimit);
-                }
+                if (item == null || --budget < 0 || depth > 9) return;
+                var text = Safe(() => item.TextNoTags ?? "");
+                if (string.IsNullOrWhiteSpace(text)) text = Safe(() => item.Text);
+                if (item.IsVisible && FollowPolicy.Same(text, "Accept")) seen = true;
+                if (item.ChildCount > 32) return;
+                var children = item.Children;
+                sb.AppendLine($"{path} visible={item.IsVisible} children={children?.Count ?? 0} rect={GetRect(item)} text=\"{Escape(text)}\"");
+                if (children == null) return;
+                int count = Math.Min(16, children.Count);
+                for (int j=0; j<count && budget>0; j++) Visit(children[j], path+"->"+j, depth+1);
             }
-
-            WriteLine("END_HOVER_CONTEXT_DUMP");
-            WriteLine(string.Empty);
-        }
-
-        private void DumpKnownHoverObjects(float mouseClientX, float mouseClientY, int maxDepth, int childLimit)
-        {
-            string[] names = new[] { "HighlightedElement", "Hover", "HoveredElement", "MouseOverElement", "UIHover" };
-            object ingame = null;
-            object ui = null;
-            try { ingame = _plugin.GameController.IngameState; } catch { }
-            try { ui = _plugin.GameController.IngameState?.IngameUi; } catch { }
-
-            foreach (var name in names)
-            {
-                object value = TryGetPropertyObject(ingame, name);
-                if (value == null) value = TryGetPropertyObject(ui, name);
-                if (value == null)
-                {
-                    WriteLine($"KNOWN_HOVER {name}=Null");
-                    continue;
-                }
-
-                WriteLine($"KNOWN_HOVER {name}=present containsClient={ContainsPoint(value, mouseClientX, mouseClientY)}");
-                DumpTreeLimited("HoverContext:" + name, value, 0, Math.Min(maxDepth, 6), name, childLimit);
-            }
-        }
-
-        private void FindHitPaths(object node, string path, int depth, int maxDepth, int childLimit, float clientX, float clientY, float screenX, float screenY, System.Collections.Generic.List<PathNode> stack, System.Collections.Generic.List<HitPath> hits)
-        {
-            if (node == null || depth > maxDepth) return;
-
-            stack.Add(new PathNode(path, node, depth));
-
-            bool hitClient = ContainsPoint(node, clientX, clientY);
-            bool hitScreen = ContainsPoint(node, screenX, screenY);
-            if (hitClient || hitScreen)
-            {
-                string mode = hitClient && hitScreen ? "client+screen" : (hitClient ? "client" : "screen");
-                hits.Add(new HitPath(path, node, depth, mode, stack.ToArray()));
-            }
-
-            object children = GetChildrenObject(node);
-            int count = GetChildrenCount(children);
-            if (count > 0 && depth < maxDepth)
-            {
-                int take = Math.Min(count, childLimit);
-                for (int i = 0; i < take; i++)
-                {
-                    object child = GetChildAt(children, i);
-                    if (child == null) continue;
-                    FindHitPaths(child, path + "->" + i.ToString(CultureInfo.InvariantCulture), depth + 1, maxDepth, childLimit, clientX, clientY, screenX, screenY, stack, hits);
-                }
-                if (count > childLimit)
-                    WriteLine($"HOVER_CONTEXT_CHILD_LIMIT path={path} count={count} scanned={childLimit}");
-            }
-
-            stack.RemoveAt(stack.Count - 1);
-        }
-
-        private void DumpTreeLimited(string scanName, object node, int depth, int maxDepth, string path, int childLimit)
-        {
-            if (node == null || depth > maxDepth) return;
-            WriteCompactNode(scanName, depth, path, node);
-            if (depth == maxDepth) return;
-
-            object children = GetChildrenObject(node);
-            int count = GetChildrenCount(children);
-            if (count <= 0) return;
-            int take = Math.Min(count, childLimit);
-            if (count > childLimit)
-                WriteLine($"TREE_CHILD_LIMIT scan={scanName} path={path} count={count} showing={take}");
-
-            for (int i = 0; i < take; i++)
-            {
-                object child = GetChildAt(children, i);
-                if (child == null) continue;
-                DumpTreeLimited(scanName, child, depth + 1, maxDepth, path + "->" + i.ToString(CultureInfo.InvariantCulture), childLimit);
-            }
-        }
-
-        private static PathNode GetTopLevelFromHit(HitPath hit)
-        {
-            if (hit.Stack == null || hit.Stack.Length == 0) return default(PathNode);
-            if (hit.Stack.Length >= 2) return hit.Stack[1];
-            return hit.Stack[0];
-        }
-
-        private static PathNode GetParentFromHit(HitPath hit)
-        {
-            if (hit.Stack == null || hit.Stack.Length == 0) return default(PathNode);
-            if (hit.Stack.Length >= 2) return hit.Stack[hit.Stack.Length - 2];
-            return hit.Stack[0];
-        }
-
-        private static bool ContainsPoint(object node, float x, float y)
-        {
-            float rx, ry, rw, rh;
-            if (!TryGetRectNumbers(node, out rx, out ry, out rw, out rh)) return false;
-            if (rw <= 0 || rh <= 0) return false;
-            return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
-        }
-
-        private static bool TryGetRectNumbers(object node, out float x, out float y, out float width, out float height)
-        {
-            x = y = width = height = 0;
-            if (node == null) return false;
             try
             {
-                dynamic d = node;
-                dynamic r = d.GetClientRect();
-                x = Convert.ToSingle(r.X, CultureInfo.InvariantCulture);
-                y = Convert.ToSingle(r.Y, CultureInfo.InvariantCulture);
-                width = Convert.ToSingle(r.Width, CultureInfo.InvariantCulture);
-                height = Convert.ToSingle(r.Height, CultureInfo.InvariantCulture);
-                return true;
-            }
-            catch
-            {
-                try
+                var roots = ui.Children;
+                var match = AutoParty.LocateCard(roots);
+                sb.AppendLine($"Roots={roots?.Count} cardRoot={match.Index} ambiguous={match.Ambiguous}");
+                if (match.Card != null)
+                    Visit(match.Card, $"IngameUi->{match.Index}->card", 0);
+                else if (roots != null)
                 {
-                    x = Convert.ToSingle(ReadProperty(node, "X"), CultureInfo.InvariantCulture);
-                    y = Convert.ToSingle(ReadProperty(node, "Y"), CultureInfo.InvariantCulture);
-                    width = Convert.ToSingle(ReadProperty(node, "Width"), CultureInfo.InvariantCulture);
-                    height = Convert.ToSingle(ReadProperty(node, "Height"), CultureInfo.InvariantCulture);
-                    return true;
+                    // Older two-label invites have no character detail section.
+                    // Never dump an arbitrary panel just because it occupied slot 107.
+                    if (roots.Count > 107 && roots[107]?.IsVisible == true && roots[107].ChildCount == 1)
+                    {
+                        var entry = roots[107].Children[0];
+                        var body = entry?.ChildCount == 1 ? entry.Children[0] : null;
+                        if (body?.ChildCount == 3 && body.Children[1]?.ChildCount == 1 &&
+                            FollowPolicy.InviteLabel(body.Children[1].Children[0]?.Text?.TrimEnd('.', '!', ':')))
+                            Visit(body, "IngameUi->107->0->0", 0);
+                    }
+                    if (pressed)
+                    {
+                        // Only structural data for unknown panels, never chat or inventory text.
+                        for (int i = 0; i < Math.Min(roots.Count, 512); i++)
+                        {
+                            var root = roots[i];
+                            if (root == null || !root.IsVisible || root.ChildCount is < 1 or > 16) continue;
+                            sb.Append($"Visible root={i} rect={GetRect(root)} childCounts=");
+                            foreach (var child in root.Children)
+                                sb.Append(child?.ChildCount.ToString() ?? "-").Append(' ');
+                            sb.AppendLine();
+                        }
+                    }
                 }
-                catch { return false; }
             }
-        }
-
-        private static object ReadProperty(object node, string property)
-        {
-            if (node == null) return null;
-            var p = node.GetType().GetProperty(property);
-            return p == null ? null : p.GetValue(node);
-        }
-
-        private static object TryGetPropertyObject(object node, string property)
-        {
-            try { return ReadProperty(node, property); } catch { return null; }
-        }
-
-        private static object GetChildrenObject(object node)
-        {
+            catch (Exception ex) { sb.AppendLine("Card read failed " + ex.GetType().Name); }
             try
             {
-                dynamic d = node;
-                return d.Children;
+                var panel = ui.InvitesPanel;
+                var rows = panel?.Invites;
+                sb.AppendLine($"InvitesPanel visible={panel?.IsVisible} rows={rows?.Count} tradeOpen={ui.TradeWindow?.IsVisible}");
+                if (rows != null)
+                for (int i=0; i<Math.Min(4, rows.Count); i++)
+                {
+                    var row = rows[i];
+                    if (row == null || !row.IsVisible) continue;
+                    seen = true;
+                    sb.AppendLine($"kind={Safe(() => row.Kind.ToString())} sender={Escape(Safe(() => row.Name))} action={Escape(Safe(() => row.ActionText))} accept={Safe(() => row.AcceptButton?.IsVisible.ToString())}");
+                }
             }
-            catch { return null; }
-        }
-
-        private static int GetChildrenCount(object children)
-        {
-            if (children == null) return 0;
-            try
-            {
-                dynamic c = children;
-                return (int)c.Count;
-            }
-            catch { return 0; }
-        }
-
-        private static object GetChildAt(object children, int index)
-        {
-            try
-            {
-                dynamic c = children;
-                return c[index];
-            }
-            catch { return null; }
-        }
-
-        private struct PathNode
-        {
-            public readonly string Path;
-            public readonly object Node;
-            public readonly int Depth;
-
-            public PathNode(string path, object node, int depth)
-            {
-                Path = path;
-                Node = node;
-                Depth = depth;
-            }
-        }
-
-        private sealed class HitPath
-        {
-            public readonly string Path;
-            public readonly object Node;
-            public readonly int Depth;
-            public readonly string Mode;
-            public readonly PathNode[] Stack;
-
-            public HitPath(string path, object node, int depth, string mode, PathNode[] stack)
-            {
-                Path = path;
-                Node = node;
-                Depth = depth;
-                Mode = mode;
-                Stack = stack;
-            }
+            catch (Exception ex) { sb.AppendLine("Typed read failed " + ex.GetType().Name); }
+            hasInvite = seen;
+            return sb.ToString();
         }
 
         public void BeginTick(bool acceptParty, bool acceptTrade)
@@ -503,7 +323,7 @@ namespace Follower
             string dir = null;
             try { dir = _plugin.Settings.Debug.AutoPartyDebugDirectory.Value; } catch { }
             if (string.IsNullOrWhiteSpace(dir))
-                dir = @"D:\cookie\exile2 — kopia\testy\FollowerDebug";
+                dir = Path.Combine(Path.GetTempPath(), "FollowerDebug");
 
             try
             {

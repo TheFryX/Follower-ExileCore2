@@ -24,6 +24,13 @@ namespace Follower
             _plugin = plugin;
         }
 
+        internal void Resync()
+        {
+            _container = _nextPoll = _tail = 0;
+            _count = 0;
+            _tailText = null;
+        }
+
         public void Tick()
         {
             var s = _plugin.Settings;
@@ -40,7 +47,11 @@ namespace Follower
             // Do not execute a backlog after a long loading screen.
             if (_nextPoll != 0 && now - _nextPoll > 5000)
                 _container = 0;
-            _nextPoll = now + Math.Clamp(s.PartyChatLeaderCommands.ChatCheckMs.Value, 50, 5000);
+            int interval = Math.Clamp(s.PartyChatLeaderCommands.ChatCheckMs.Value, 50, 5000);
+            // Fast resume on the regular profile, keep the configured idle cost on VMs.
+            if (_plugin.WaitingForFollowCommand && !s.Navigation.VmMode.Value)
+                interval = Math.Min(interval, 60);
+            _nextPoll = now + interval;
 
             var leader = s.General.LeaderName?.Value?.Trim();
             if (!string.Equals(_leader, leader, StringComparison.OrdinalIgnoreCase))

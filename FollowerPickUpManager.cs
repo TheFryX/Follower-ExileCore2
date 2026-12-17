@@ -27,7 +27,12 @@ internal sealed class FollowerPickUpManager
     private const int PlayerAllocationOwnerTokenOffset = 0x1D0;
     private const int FixedScanIntervalMs = 250;
     private const int FixedPauseBetweenPickupClicksMs = 650;
-    private const int FixedMinimumFreeInventorySlots = 0;
+    private int _before = -1, _quantity;
+    private string _itemPath;
+    private DateTime _nextMaintenance;
+    public string LastResult { get; private set; } = "No pickup yet";
+    private string _priorityText;
+    private string[] _priorityNames = Array.Empty<string>();
     private const int FixedFailedItemBlacklistMs = 12000;
 
     private readonly Follower _plugin;
@@ -94,6 +99,17 @@ internal sealed class FollowerPickUpManager
 
     public void Reset(string reason)
     {
+        if (reason == "AreaChange")
+        {
+            _blacklistedUntilByEntityId.Clear();
+            _nextScanAt = _nextMaintenance = DateTime.MinValue;
+            LastResult = "No pickup in area";
+        }
+        else if (_state != PickupState.Idle && reason != "Complete")
+            LastResult = reason;
+        _before = -1;
+        _itemPath = null;
+        _quantity = 0;
         _state = PickupState.Idle;
         _currentTarget = null;
         _nextActionAt = DateTime.MinValue;
@@ -356,7 +372,7 @@ internal sealed class FollowerPickUpManager
         }
     }
 
-    public bool Tick()
+    public bool Tick(Entity leader)
     {
         using var __profileScope = _plugin.ProfileScope("Follower.PickUp.Tick");
 
@@ -368,25 +384,29 @@ internal sealed class FollowerPickUpManager
             return false;
         }
 
-        if (!IsSafeAutomationContext())
+        var now = DateTime.Now;
+        if (_state == PickupState.Idle && now < _nextScanAt) return false;
+        if (!IsSafeAutomationContext() || !CanStartPickupNearLeader(leader))
         {
-            if (_state != PickupState.Idle)
-                Reset("UnsafeContext");
+            if (_state != PickupState.Idle) Reset("Pickup interrupted");
+            _nextScanAt = now.AddMilliseconds(FixedScanIntervalMs);
             return false;
         }
+        if (now >= _nextMaintenance)
+        {
+            _nextMaintenance = now.AddMilliseconds(800);
+            PruneBlacklist();
+            CompileRulesIfNeeded();
+            LogCompileErrorsIfNeeded();
+        }
 
-        PruneBlacklist();
-        CompileRulesIfNeeded();
-        LogCompileErrorsIfNeeded();
-
-        var now = DateTime.Now;
         if (_state == PickupState.Idle)
-            return TickIdle(now);
+            return TickIdle(now, leader);
 
         return TickActive(now);
     }
 
-    private bool TickIdle(DateTime now)
+    private bool TickIdle(DateTime now, Entity leader)
     {
         if (now < _nextScanAt)
             return false;
@@ -396,8 +416,6 @@ internal sealed class FollowerPickUpManager
         if (!IsPickUpEverythingEnabled() && _compiledRules.Count == 0)
             return false;
 
-        if (!CanStartPickupNearLeader())
-            return false;
 
         var target = FindBestTarget();
         if (target == null)
@@ -435,6 +453,15 @@ internal sealed class FollowerPickUpManager
         if (now < _nextActionAt)
             return true;
 
+        if (_lastPickupClickAt != DateTime.MinValue && _before >= 0 &&
+            FollowPolicy.Confirmed(_before, CountInventory(_itemPath), _quantity))
+        {
+            LastResult = $"Inventory +{_quantity} · {_currentTarget.DisplayName}";
+            _blacklistedUntilByEntityId[_currentTarget.EntityId] = now.AddMilliseconds(900);
+            CompletePickup(LastResult);
+            return false;
+        }
+
         var refreshed = FindTargetByEntityId(_currentTarget.EntityId);
         if (refreshed == null)
             return TickMissingTarget(now);
@@ -444,6 +471,11 @@ internal sealed class FollowerPickUpManager
         _targetMissingSince = DateTime.MinValue;
 
         var distance = refreshed.Distance;
+        if (_lastPickupClickAt != DateTime.MinValue && !FollowPolicy.Same(refreshed.ItemEntity.Path, _itemPath))
+        {
+            Reset("Pickup target changed");
+            return false;
+        }
         var maxRange = Math.Max(50, _plugin.Settings.PickUp.ItemPickupRange.Value);
         if (distance > maxRange * 1.35f)
         {
@@ -452,21 +484,21 @@ internal sealed class FollowerPickUpManager
             return false;
         }
 
-        if (_state == PickupState.WaitingAfterClick && _currentTarget.Attempts >= Math.Max(1, _plugin.Settings.PickUp.MaxAttemptsPerItem.Value))
+        if (_currentTarget.Attempts >= Math.Max(1, _plugin.Settings.PickUp.MaxAttemptsPerItem.Value))
         {
             BlacklistCurrent("max attempts and item still visible");
             Reset("MaxAttempts");
             return false;
         }
 
-        // Prefer clicking the ground label whenever it is visible. The client will path to the item,
-        // and the follower keeps normal following suppressed until the pickup finishes or times out.
+        if (FollowPolicy.ShouldApproach(distance, _plugin.Settings.PickUp.ItemClickDistance.Value))
+        {
+            _hoverClickAt = DateTime.MinValue;
+            _hoverEntityId = 0;
+            return MoveTowardCurrentTarget(now);
+        }
         if (IsLabelClickable(_currentTarget.LabelElement, _currentTarget.ClientRect))
             return HoverAndClickCurrentTarget(now);
-
-        var clickDistance = Math.Max(10, _plugin.Settings.PickUp.ItemClickDistance.Value);
-        if (distance > clickDistance)
-            return MoveTowardCurrentTarget(now);
 
         _currentTarget.Attempts++;
         if (_currentTarget.Attempts >= Math.Max(1, _plugin.Settings.PickUp.MaxAttemptsPerItem.Value))
@@ -482,12 +514,6 @@ internal sealed class FollowerPickUpManager
 
     private bool TickMissingTarget(DateTime now)
     {
-        if (_lastPickupClickAt != DateTime.MinValue && (now - _lastPickupClickAt).TotalMilliseconds >= 250)
-        {
-            CompletePickup("item disappeared after click");
-            return false;
-        }
-
         if (_targetMissingSince == DateTime.MinValue)
             _targetMissingSince = now;
 
@@ -499,7 +525,8 @@ internal sealed class FollowerPickUpManager
 
         if (_lastPickupClickAt != DateTime.MinValue)
         {
-            CompletePickup("item disappeared");
+            BlacklistCurrent("no inventory increase");
+            Reset("Pickup unconfirmed");
             return false;
         }
 
@@ -511,15 +538,14 @@ internal sealed class FollowerPickUpManager
     private bool MoveTowardCurrentTarget(DateTime now)
     {
         _state = PickupState.MovingToItem;
-        var screenPos = _plugin.WorldToValidScreenPositionForAutomation(_currentTarget.WorldPosition);
-        _plugin.TryMoveCursorForAutomation(screenPos);
-        _plugin.QueueMovementKeyTapForAutomation(30, 25);
+        _plugin.WalkToInteraction(_currentTarget.WorldPosition);
         _nextActionAt = now.AddMilliseconds(MinMovementActionGapMs + _random.Next(45));
         return true;
     }
 
     private bool HoverAndClickCurrentTarget(DateTime now)
     {
+        if (Mouse.IsGuardLocked) return true;
         _state = PickupState.HoveringItem;
 
         if (!IsLabelClickable(_currentTarget.LabelElement, _currentTarget.ClientRect))
@@ -558,10 +584,30 @@ internal sealed class FollowerPickUpManager
         if (now < _hoverClickAt)
             return true;
 
+        if (Mouse.IsGuardLocked) return true;
+        if (_lastPickupClickAt == DateTime.MinValue)
+        {
+            try
+            {
+                _itemPath = _currentTarget.ItemEntity.Path;
+                _quantity = StackSize(_currentTarget.ItemEntity);
+                _before = CountInventory(_itemPath);
+            }
+            catch { _before = -1; }
+            if (_before < 0 || _quantity <= 0)
+            {
+                _nextActionAt = now.AddMilliseconds(150);
+                return true;
+            }
+        }
         _plugin.PrepareForPluginMouseAction("Follower.PickUp.Click.Prepare");
-        if (!Mouse.IsGuardLocked)
-            Mouse.SetCursorPosAndLeftClickHuman(clickPos, 0);
+        bool sent = Mouse.TryPlaceAndClick(clickPos, 0);
         _plugin.CompletePluginMouseAction("Follower.PickUp.Click.Complete");
+        if (!sent)
+        {
+            _nextActionAt = now.AddMilliseconds(120);
+            return true;
+        }
 
         _currentTarget.Attempts++;
         _lastPickupClickAt = now;
@@ -605,60 +651,15 @@ internal sealed class FollowerPickUpManager
         }
     }
 
-    private bool CanStartPickupNearLeader()
+    private bool CanStartPickupNearLeader(Entity leader)
     {
         if (!(_plugin.Settings.PickUp.RequireLeaderNearbyToStart?.Value ?? true))
             return true;
 
-        var leaderName = _plugin.Settings.General.LeaderName.Value?.Trim();
-        if (string.IsNullOrWhiteSpace(leaderName))
-            return false;
-
-        var leader = FindLeaderEntity(leaderName);
         if (leader == null)
             return false;
 
         return Vector3.Distance(_plugin.GameController.Player.Pos, leader.Pos) <= Math.Max(100, _plugin.Settings.PickUp.MaxDistanceFromLeaderToStart.Value);
-    }
-
-    private Entity FindLeaderEntity(string leaderName)
-    {
-        IEnumerable<Entity> entities = null;
-        try { entities = _plugin.GameController.EntityListWrapper?.Entities; } catch { }
-        var leader = FindLeaderIn(entities, leaderName);
-        if (leader != null)
-            return leader;
-
-        try { entities = _plugin.GameController.Entities; } catch { entities = null; }
-        return FindLeaderIn(entities, leaderName);
-    }
-
-    private static Entity FindLeaderIn(IEnumerable<Entity> entities, string leaderName)
-    {
-        if (entities == null)
-            return null;
-
-        Entity[] snapshot;
-        try { snapshot = entities.ToArray(); }
-        catch { return null; }
-
-        foreach (var entity in snapshot)
-        {
-            try
-            {
-                if (entity?.Type != EntityType.Player)
-                    continue;
-
-                var playerName = entity.GetComponent<Player>()?.PlayerName;
-                if (string.Equals(playerName?.Trim(), leaderName, StringComparison.OrdinalIgnoreCase))
-                    return entity;
-            }
-            catch
-            {
-            }
-        }
-
-        return null;
     }
 
     private bool AnyNearbyMonsters()
@@ -677,11 +678,45 @@ internal sealed class FollowerPickUpManager
 
     private PickupTarget FindBestTarget()
     {
+        var settings = _plugin.Settings.PickUp;
+        string text = settings.PriorityNames.Value ?? "";
+        if (_priorityText != text)
+        {
+            _priorityText = text;
+            _priorityNames = text.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        }
         PickupTarget best = null;
+        int bestRank = int.MaxValue;
+        double bestPrice = 0;
+        Func<Entity, double> lookup = null;
+        bool attempted = false;
         foreach (var target in EnumerateMatchingTargets())
         {
-            if (best == null || target.Distance < best.Distance)
+            int rank = 0;
+            while (rank < _priorityNames.Length &&
+                !(target.DisplayName?.Contains(_priorityNames[rank], StringComparison.OrdinalIgnoreCase) ?? false)) rank++;
+            if (rank > bestRank) continue;
+            double price = 0;
+            if (settings.PreferPrice.Value)
+            {
+                try
+                {
+                    if (!attempted)
+                    {
+                        attempted = true;
+                        lookup = _plugin.GameController.PluginBridge.GetMethod<Func<Entity, double>>("NinjaPrice.GetValue");
+                    }
+                    double value = lookup?.Invoke(target.ItemEntity) ?? 0;
+                    if (double.IsFinite(value) && value > 0) price = value;
+                }
+                catch { /* Optional bridge is unavailable or has no price for this item. */ }
+            }
+            if (best == null || FollowPolicy.Prefer(rank, price, target.Distance, bestRank, bestPrice, best.Distance))
+            {
                 best = target;
+                bestRank = rank;
+                bestPrice = price;
+            }
         }
 
         return best;
@@ -689,7 +724,7 @@ internal sealed class FollowerPickUpManager
 
     private PickupTarget FindTargetByEntityId(uint entityId)
     {
-        foreach (var target in EnumerateMatchingTargets())
+        foreach (var target in EnumerateMatchingTargets(entityId))
         {
             if (target.EntityId == entityId)
             {
@@ -701,19 +736,21 @@ internal sealed class FollowerPickUpManager
         return null;
     }
 
-    private IEnumerable<PickupTarget> EnumerateMatchingTargets()
+    private IEnumerable<PickupTarget> EnumerateMatchingTargets(uint? requiredId = null)
     {
         var labels = GetVisibleGroundLabels();
         if (labels == null)
             yield break;
 
+        // This iterator is consumed synchronously. A later hover or retry gets a fresh snapshot.
+        var bag = new ScanInventory();
         var inspected = 0;
         foreach (var raw in labels)
         {
             if (++inspected > MaxLabelsToInspect)
                 yield break;
 
-            var target = TryCreateTarget(raw);
+            var target = TryCreateTarget(raw, requiredId, bag);
             if (target != null)
                 yield return target;
         }
@@ -748,7 +785,7 @@ internal sealed class FollowerPickUpManager
         }
     }
 
-    private PickupTarget TryCreateTarget(object rawLabel)
+    private PickupTarget TryCreateTarget(object rawLabel, uint? requiredId, ScanInventory bag)
     {
         try
         {
@@ -761,14 +798,14 @@ internal sealed class FollowerPickUpManager
                 try { groundEntity = (Entity)raw.ItemOnGround; } catch { }
             }
 
-            if (groundEntity == null || !groundEntity.IsValid || groundEntity.IsHidden || !groundEntity.IsTargetable)
+            if (groundEntity == null || (requiredId.HasValue && groundEntity.Id != requiredId.Value) || !groundEntity.IsValid || groundEntity.IsHidden || !groundEntity.IsTargetable)
                 return null;
 
             if (groundEntity.Path == null || groundEntity.Type != EntityType.WorldItem)
                 return null;
 
             var distance = groundEntity.DistancePlayer;
-            if (distance > Math.Max(50, _plugin.Settings.PickUp.ItemPickupRange.Value))
+            if (!float.IsFinite(distance) || distance < 0 || distance > Math.Max(50, _plugin.Settings.PickUp.ItemPickupRange.Value) * (requiredId.HasValue ? 1.35f : 1f))
                 return null;
 
             if (IsBlacklisted(groundEntity.Id))
@@ -798,7 +835,7 @@ internal sealed class FollowerPickUpManager
             if (!IsPickUpEverythingEnabled() && !MatchesRules(itemData, itemEntity, labelElement, out ruleName))
                 return null;
 
-            if (!CanFitInventory(itemData))
+            if (!CanFitInventory(itemData, bag) || groundEntity.Pos == Vector3.Zero || !float.IsFinite(groundEntity.Pos.LengthSquared()))
                 return null;
 
             return new PickupTarget
@@ -1270,177 +1307,119 @@ internal sealed class FollowerPickUpManager
         try { _plugin.LogMessage("PickUp rule compile errors: " + _lastCompileErrors, 5); } catch { }
     }
 
-    private bool IsInventoryReserveReached()
+    private static int StackSize(Entity entity) =>
+        entity.HasComponent<ComponentStack>() ? entity.GetComponent<ComponentStack>()?.Size ?? 0 : 1;
+
+    private int CountInventory(string path)
     {
+        if (string.IsNullOrWhiteSpace(path)) return -1;
         try
         {
-            var reserveCells = Math.Max(0, FixedMinimumFreeInventorySlots);
-            if (reserveCells <= 0)
-                return false;
-
-            var inventory = GetPlayerInventory();
-            if (inventory == null)
-                return false;
-
-            var occupied = GetContainer2DArray(inventory);
-            if (occupied == null)
-                return false;
-
-            var free = 0;
-            for (var y = 0; y < inventory.Rows; y++)
-            for (var x = 0; x < inventory.Columns; x++)
+            var inv = GetPlayerInventory();
+            if (inv == null) return -1;
+            var count = inv.ItemCount;
+            var slots = inv.InventorySlotItems;
+            if (slots == null || slots.Count != count) return -1;
+            int units = 0;
+            foreach (var slot in slots)
             {
-                if (!occupied[y, x])
-                    free++;
-                if (free > reserveCells)
-                    return false;
+                var item = slot?.Item;
+                if (item == null || !item.IsValid || string.IsNullOrEmpty(item.Path)) return -1;
+                if (item.Path != path) continue;
+                int quantity = StackSize(item);
+                if (quantity <= 0) return -1;
+                units += quantity;
             }
-
-            return free <= reserveCells;
+            return count == inv.ItemCount ? units : -1;
         }
-        catch
-        {
-            return false;
-        }
+        catch { return -1; }
     }
 
-    private bool CanFitInventory(ItemData item)
+    private sealed class ScanInventory
+    {
+        public bool Attempted;
+        public bool[,] Occupied;
+        public readonly Dictionary<string, int> StackRoom = new(StringComparer.Ordinal);
+        public readonly Dictionary<(int Height, int Width), bool> Fits = new();
+    }
+
+    private bool CanFitInventory(ItemData item, ScanInventory bag)
+    {
+        if (!bag.Attempted)
+        {
+            bag.Attempted = true;
+            ReadInventory(bag);
+        }
+        if (bag.Occupied == null || string.IsNullOrEmpty(item.Entity.Path)) return false;
+        if (bag.StackRoom.TryGetValue(item.Entity.Path, out int room) &&
+            item.Entity.HasComponent<ComponentStack>() && FollowPolicy.StackFits(room, StackSize(item.Entity)))
+            return true;
+        var size = ((int)item.Height, (int)item.Width);
+        if (!bag.Fits.TryGetValue(size, out bool fits))
+        {
+            fits = FollowPolicy.HasSpace(bag.Occupied, size.Item1, size.Item2, _plugin.Settings.PickUp.ReservedCells.Value);
+            bag.Fits[size] = fits;
+        }
+        return fits;
+    }
+
+    private void ReadInventory(ScanInventory bag)
     {
         var inventory = GetPlayerInventory();
-        if (inventory == null)
-            return false;
-
-        try
+        if (inventory == null) return;
+        var count = inventory.ItemCount;
+        var slots = inventory.InventorySlotItems;
+        if (slots == null || slots.Count != count) return;
+        int rows = inventory.Rows, cols = inventory.Columns;
+        if (rows <= 0 || cols <= 0 || rows > 64 || cols > 64) return;
+        var occupied = new bool[rows, cols];
+        foreach (var slot in slots)
         {
-            var inventoryItems = inventory.InventorySlotItems;
-            if (inventoryItems.Any(x => CanItemBeStacked(item, x)))
-                return true;
-
-            var itemHeight = Math.Clamp(item.Height, 1, Math.Max(1, inventory.Rows));
-            var itemWidth = Math.Clamp(item.Width, 1, Math.Max(1, inventory.Columns));
-            if (WouldViolateInventoryReserve(inventory, itemHeight, itemWidth))
-                return false;
-
-            return FindSpotInventory(itemHeight, itemWidth, inventory) != null;
+            var entity = slot?.Item;
+            if (entity == null || !entity.IsValid || slot.PosX < 0 || slot.PosY < 0 ||
+                slot.SizeX <= 0 || slot.SizeY <= 0 ||
+                slot.PosX > cols - slot.SizeX || slot.PosY > rows - slot.SizeY) return;
+            for (int y = slot.PosY; y < slot.PosY + slot.SizeY; y++)
+            for (int x = slot.PosX; x < slot.PosX + slot.SizeX; x++)
+            {
+                if (occupied[y, x]) return;
+                occupied[y, x] = true;
+            }
+            // Missing stack data only disallows merging into this slot. It is still occupied.
+            try
+            {
+                if (!entity.HasComponent<ComponentStack>()) continue;
+                var stack = entity.GetComponent<ComponentStack>();
+                if (stack == null || stack.Size < 1 || string.IsNullOrEmpty(entity.Path)) continue;
+                int room = (int)stack.Info.MaxStackSize - stack.Size;
+                if (room > 0 && (!bag.StackRoom.TryGetValue(entity.Path, out int old) || old < room))
+                    bag.StackRoom[entity.Path] = room;
+            }
+            catch { /* Re-evaluate the stack on the next scan. */ }
         }
-        catch
-        {
-            return true;
-        }
-    }
-
-    private bool WouldViolateInventoryReserve(ServerInventory inventory, int itemHeight, int itemWidth)
-    {
-        try
-        {
-            var reserveCells = Math.Max(0, FixedMinimumFreeInventorySlots);
-            if (reserveCells <= 0)
-                return false;
-
-            var occupied = GetContainer2DArray(inventory);
-            if (occupied == null)
-                return false;
-
-            var free = 0;
-            for (var y = 0; y < inventory.Rows; y++)
-            for (var x = 0; x < inventory.Columns; x++)
-                if (!occupied[y, x])
-                    free++;
-
-            var neededCells = Math.Max(1, itemHeight * itemWidth);
-            return free - neededCells <= reserveCells;
-        }
-        catch
-        {
-            return false;
-        }
+        if (count == inventory.ItemCount) bag.Occupied = occupied;
     }
 
     private ServerInventory GetPlayerInventory()
     {
         try
         {
-            var inventories = _plugin.GameController.Game?.IngameState?.Data?.ServerData?.PlayerInventories;
+            var inventories = _plugin.GameController.IngameState?.ServerData?.PlayerInventories;
             if (inventories == null || inventories.Count == 0)
                 return null;
 
-            return inventories[0].Inventory;
+            foreach (var holder in inventories)
+            {
+                var inv = holder.Inventory;
+                if (inv != null && inv.InventSlot == InventorySlotE.MainInventory1 &&
+                    inv.Address != 0 && inv.Rows > 0 && inv.Columns > 0) return inv;
+            }
+            return null;
         }
         catch
         {
             return null;
         }
-    }
-
-    private Vector2? FindSpotInventory(int itemHeight, int itemWidth, ServerInventory inventory)
-    {
-        var inventorySlots = GetContainer2DArray(inventory);
-        if (inventorySlots == null)
-            return null;
-
-        for (var y = 0; y <= inventory.Rows - itemHeight; y++)
-        {
-            for (var x = 0; x <= inventory.Columns - itemWidth; x++)
-            {
-                var obstructed = false;
-
-                for (var xWidth = 0; xWidth < itemWidth && !obstructed; xWidth++)
-                for (var yHeight = 0; yHeight < itemHeight && !obstructed; yHeight++)
-                    obstructed |= inventorySlots[y + yHeight, x + xWidth];
-
-                if (!obstructed)
-                    return new Vector2(x, y);
-            }
-        }
-
-        return null;
-    }
-
-    private static bool CanItemBeStacked(ItemData item, ServerInventory.InventSlotItem inventoryItem)
-    {
-        try
-        {
-            if (item.Entity.Path != inventoryItem.Item.Path)
-                return false;
-
-            if (!item.Entity.HasComponent<ComponentStack>() || !inventoryItem.Item.HasComponent<ComponentStack>())
-                return false;
-
-            var itemStackComp = item.Entity.GetComponent<ComponentStack>();
-            var inventoryItemStackComp = inventoryItem.Item.GetComponent<ComponentStack>();
-
-            return inventoryItemStackComp.Size + itemStackComp.Size <= inventoryItemStackComp.Info.MaxStackSize;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private bool[,] GetContainer2DArray(ServerInventory inventory)
-    {
-        var containerCells = new bool[inventory.Rows, inventory.Columns];
-
-        try
-        {
-            foreach (var item in inventory.InventorySlotItems)
-            {
-                var startX = Math.Max(0, item.PosX);
-                var startY = Math.Max(0, item.PosY);
-                var endX = Math.Min(inventory.Columns, item.PosX + item.SizeX);
-                var endY = Math.Min(inventory.Rows, item.PosY + item.SizeY);
-
-                for (var y = startY; y < endY; y++)
-                for (var x = startX; x < endX; x++)
-                    containerCells[y, x] = true;
-            }
-        }
-        catch (Exception ex)
-        {
-            try { _plugin.LogMessage("PickUp inventory fit check error: " + ex.Message, 5); } catch { }
-        }
-
-        return containerCells;
     }
 
     private bool IsLabelClickable(object labelElement, RectangleF? customRect)
@@ -1458,8 +1437,7 @@ internal sealed class FollowerPickUpManager
             var windowRect = _plugin.GameController.Window.GetWindowRectangleTimeCache;
             var localWindowRect = new RectangleF(0, 0, windowRect.Width, windowRect.Height);
             localWindowRect.Inflate(-36, -36);
-            windowRect.Inflate(-36, -36);
-            return localWindowRect.Contains(center.X, center.Y) || windowRect.Contains(center.X, center.Y);
+            return localWindowRect.Contains(center.X, center.Y);
         }
         catch
         {
@@ -1475,9 +1453,12 @@ internal sealed class FollowerPickUpManager
 
         var center = rect.Center;
         var offset = Math.Max(0, _plugin.Settings.General.RandomClickOffset.Value);
+        offset = Math.Min(offset, Math.Max(0, (int)Math.Min(rect.Width / 2, rect.Height) - 2));
         var xJitter = offset > 0 ? _random.Next(-offset, offset + 1) : 0;
         var yJitter = offset > 0 ? _random.Next(-Math.Max(1, offset / 2), Math.Max(1, offset / 2) + 1) : 0;
-        return new Vector2(center.X + xJitter, center.Y + yJitter);
+        var window = _plugin.GameController.Window.GetWindowRectangle();
+        var point = new Vector2(center.X + xJitter, center.Y + yJitter) + window.Location;
+        return window.Contains(point.X, point.Y) && Mouse.IsPointReasonable(point) ? point : Vector2.Zero;
     }
 
     private static RectangleF GetRect(object labelElement, RectangleF? customRect)

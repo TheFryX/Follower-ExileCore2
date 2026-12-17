@@ -19,15 +19,10 @@ namespace Follower
         private const int DumpPassVerifyDelayMs = 450;
         private const int MaxDumpPasses = 5;
         private const int MaxAcceptAttempts = 6;
-        private const int AcceptGlobalScanMaxNodes = 20000;
-        private const int AcceptGlobalScanMaxDepth = 32;
-        private const float CapturedAcceptCenterClientX = 115f;
-        private const float CapturedAcceptCenterClientY = 984.25f;
         private const int MinimumAcceptDelayAfterDumpMs = 1600;
         private const int InventoryVisibilityRecheckDelayMs = 100;
-        private const int AcceptMoveSettleMs = 120;
-        private const int AcceptMouseDownMs = 85;
-        private const float AcceptScreenBottomOffsetY = 52f;
+        private long _acceptButton, _acceptHoveredAt;
+        private Vector2 _acceptPoint;
         private const string AcceptDebugFileName = "TradeDumpAcceptDebug.txt";
         private static int _globalSequenceCounter;
 
@@ -55,8 +50,9 @@ namespace Follower
         private string _startedCommand = string.Empty;
         private int _sequenceId;
         private bool _debugPathLoggedThisSequence;
-        private bool _hasCachedAcceptScreenPoint;
-        private Vector2 _cachedAcceptScreenPoint = Vector2.Zero;
+        private int _expectedOfferCount;
+        private readonly List<(string Path, int Size)> _expectedItems = new();
+        private long _tradeAddress;
 
         public TradeInventoryDump(Follower plugin)
         {
@@ -70,6 +66,12 @@ namespace Follower
         public string Status => _state == DumpState.Idle
             ? "Idle"
             : $"{_state} item={Math.Min(_itemIndex + 1, Math.Max(1, _items.Count))}/{Math.Max(1, _items.Count)} acceptAttempts={_acceptAttempts}";
+
+        internal void Cancel()
+        {
+            if (_state == DumpState.Idle) return;
+            Reset();
+        }
 
         public void Start(string leaderName, string commandText)
         {
@@ -219,15 +221,12 @@ namespace Follower
 
             if (_items.Count == 0)
             {
-                var noDumpableItemsMessage = _ignoredItemsSkippedInSnapshot > 0
-                    ? $"TradeDump: no dumpable inventory items; skipped {_ignoredItemsSkippedInSnapshot} ignored item(s); clicking trade accept."
-                    : "TradeDump: inventory is empty; clicking trade accept.";
-                _plugin.LogMessage(noDumpableItemsMessage, 3);
-                _state = DumpState.WaitBeforeAccept;
-                _nextActionAt = now.AddMilliseconds(GetAcceptDelayAfterDumpMs());
-                return true;
+                Abort("inventory empty or unreadable; manual confirmation required");
+                return false;
             }
-
+            _expectedOfferCount = _items.Count;
+            _expectedItems.Clear();
+            foreach (var target in _items) _expectedItems.Add(target.Signature);
             _dumpPass = 1;
             _lastResidualCount = _items.Count;
             var dumpMessage = _ignoredItemsSkippedInSnapshot > 0
@@ -279,6 +278,17 @@ namespace Follower
                     return true;
 
                 case ClickPhase.AfterMouseMove:
+                    if (Mouse.IsGuardLocked || Mouse.LeftAlreadyDown() ||
+                        Vector2.Distance(Mouse.GetCursorPositionVector(), _currentItemScreenPos) > 5)
+                    {
+                        Abort("cursor moved before trade click");
+                        return false;
+                    }
+                    if (!CurrentSlotMatches(_items[_itemIndex]))
+                    {
+                        Abort("inventory target changed before trade click");
+                        return false;
+                    }
                     Mouse.LeftMouseDown();
                     _clickPhase = ClickPhase.AfterMouseDown;
                     _nextActionAt = now.AddMilliseconds(MouseDownDelayMs);
@@ -325,10 +335,11 @@ namespace Follower
 
             if (!visualVerificationReliable)
             {
-                _plugin.LogMessage("TradeDump: visual inventory verification unavailable; accepting after one click sweep to avoid false residual loops.", 3);
-                _state = DumpState.WaitBeforeAccept;
-                _nextActionAt = now.AddMilliseconds(GetAcceptDelayAfterDumpMs());
-                return true;
+                if (!OfferMatches())
+                {
+                    Abort("could not verify the offer");
+                    return false;
+                }
             }
 
             if (_items.Count == 0)
@@ -383,7 +394,7 @@ namespace Follower
         {
             ReleaseCtrlIfHeld();
 
-            if (!(_plugin.Settings.TpTrade.AutoAcceptTradeAfterDump?.Value ?? true))
+            if (_plugin.Settings.TpTrade.AutoAcceptTradeAfterDump?.Value != true)
             {
                 Complete("auto accept after dump disabled");
                 return false;
@@ -406,6 +417,12 @@ namespace Follower
 
         private bool TickAccepting(DateTime now)
         {
+            if (_plugin.Settings.TpTrade.AutoAcceptTradeAfterDump?.Value != true)
+            {
+                Complete("auto accept disabled before click");
+                return false;
+            }
+
             if (!IsTradeWindowOpen())
             {
                 Complete("trade window closed before accept click");
@@ -415,24 +432,60 @@ namespace Follower
             if (now < _nextActionAt)
                 return true;
 
+            if (!OfferMatches())
+            {
+                Abort("offer changed or unreadable, confirm manually");
+                return false;
+            }
+            var button = _plugin.GameController.IngameState.IngameUi.TradeWindow.AcceptButton;
+            if (button != null && button.Address != 0 && button.IsVisible && !Mouse.IsGuardLocked &&
+                !Mouse.LeftAlreadyDown() && _plugin.GameController.Window.IsForeground())
+            {
+                var rect = button.GetClientRect();
+                var window = _plugin.GameController.Window.GetWindowRectangle();
+                var point = rect.Center + window.Location;
+                if (rect.Width > 0 && rect.Height > 0 && Mouse.IsPointReasonable(point) &&
+                    window.Contains(point.X, point.Y))
+                {
+                    if (_acceptButton == 0)
+                    {
+                        _plugin.PrepareForPluginMouseAction("Trade.Accept.Hover");
+                        if (!Mouse.SetCursorPos((int)MathF.Round(point.X), (int)MathF.Round(point.Y)))
+                        {
+                            Abort("could not hover trade Accept");
+                            return false;
+                        }
+                        _acceptButton = button.Address;
+                        _acceptPoint = point;
+                        _acceptHoveredAt = Environment.TickCount64;
+                        return true;
+                    }
+                    long elapsed = Environment.TickCount64 - _acceptHoveredAt;
+                    if (elapsed < 120) return true;
+                    if (!FollowPolicy.ConfirmTradeTarget(_acceptButton, button.Address, _acceptPoint,
+                        point, Mouse.GetCursorPositionVector(), elapsed) || !OfferMatches())
+                    {
+                        Abort("trade window, cursor or offer changed after hover");
+                        return false;
+                    }
+                    if (!Mouse.TryPlaceAndClick(point, 0))
+                    {
+                        Abort("trade click was not sent");
+                        return false;
+                    }
+                    _plugin.CompletePluginMouseAction("Trade.Accept");
+                    WriteAcceptDebug($"Verified recipient and {_expectedOfferCount} offered items");
+                    MarkAcceptClicked(now);
+                    return true;
+                }
+            }
+
+            if (_acceptButton != 0)
+            {
+                Abort("trade button unavailable after hover");
+                return false;
+            }
             _acceptAttempts++;
-
-            // First try the direct known Accept path and cache the real screen coordinate. Do not do any deep/global UI scan here.
-            // After the first successful resolve, later trades use the cached point first.
-            if (ClickTradeAcceptFastPath())
-            {
-                MarkAcceptClicked(now);
-                return true;
-            }
-
-            // Last resort: click a fixed area at the bottom-left of the current screen/window. This avoids the DPI/virtual-screen
-            // mismatch where ExileCore reports Y~984 but SetCursorPos clamps to the physical/logical screen bottom.
-            if (ClickTradeAcceptFallback())
-            {
-                MarkAcceptClicked(now);
-                return true;
-            }
-
             if (_acceptAttempts >= MaxAcceptAttempts)
             {
                 _plugin.LogMessage("TradeDump: could not find/click trade Accept after retries; ending sequence.", 5);
@@ -490,8 +543,13 @@ namespace Follower
                 _plugin.Settings.TpTrade.TradeDumpIgnoredCells = InventoryGridIgnoreHelper.Normalize(_plugin.Settings.TpTrade.TradeDumpIgnoredCells);
                 var ignoredCells = _plugin.Settings.TpTrade.TradeDumpIgnoredCells;
 
-                var inventoryItems = _plugin.GameController.IngameState.ServerData.PlayerInventories[0]
-                    .Inventory.InventorySlotItems
+                var inventory = _plugin.GameController.IngameState.ServerData.PlayerInventories
+                    .Select(x => x.Inventory).FirstOrDefault(inv =>
+                        inv != null && inv.InventSlot == ExileCore2.Shared.Enums.InventorySlotE.MainInventory1);
+                var slots = inventory?.InventorySlotItems;
+                if (slots == null || slots.Count != inventory.ItemCount || slots.Any(x => x?.Item == null))
+                    return new List<DumpItemTarget>();
+                var inventoryItems = slots
                     .Where(x => x.Item != null)
                     .OrderBy(x => x.PosY)
                     .ThenBy(x => x.PosX)
@@ -507,8 +565,8 @@ namespace Follower
                     }
 
                     var target = CreateDumpItemTarget(item);
-                    if (target != null)
-                        dumpableItems.Add(target);
+                    if (target == null) return new List<DumpItemTarget>();
+                    dumpableItems.Add(target);
                 }
 
                 return dumpableItems;
@@ -545,6 +603,8 @@ namespace Follower
 
                 return new DumpItemTarget
                 {
+                    ItemAddress = item.Item.Address,
+                Signature = Signature(item.Item),
                     PosX = item.PosX,
                     PosY = item.PosY,
                     SizeX = item.SizeX,
@@ -820,29 +880,52 @@ namespace Follower
 
         private bool IsTradeWindowOpen()
         {
-            try
-            {
-                dynamic ui = _plugin.GameController.IngameState?.IngameUi;
-                if (ui == null) return false;
+            var trade = _plugin.GameController.IngameState?.IngameUi?.TradeWindow;
+            if (trade == null || trade.Address == 0 || !trade.IsVisible) return false;
+            var settings = _plugin.Settings;
+            if (!FollowPolicy.Same(_startedByLeader, settings.General.LeaderName.Value) ||
+                !FollowPolicy.Same(trade.NameSeller, _startedByLeader) ||
+                (_tradeAddress != 0 && _tradeAddress != trade.Address))
+                throw new InvalidOperationException("trade partner or window could not be verified");
+            if (_tradeAddress == 0 && trade.YourOffer?.Count != 0)
+                throw new InvalidOperationException("trade already contains items or cannot be read");
+            _tradeAddress = trade.Address;
+            return true;
+        }
 
-                dynamic tradeWindow = null;
-                try { tradeWindow = ui.TradeWindow; } catch { tradeWindow = null; }
-                if (IsVisibleElement(tradeWindow)) return true;
+        private static (string Path, int Size) Signature(Entity item)
+        {
+            if (item == null || !item.IsValid || string.IsNullOrEmpty(item.Path))
+                throw new InvalidOperationException("Unreadable trade item");
+            int size = item.HasComponent<ExileCore2.PoEMemory.Components.Stack>()
+                ? item.GetComponent<ExileCore2.PoEMemory.Components.Stack>()?.Size ?? 0 : 1;
+            if (size <= 0) throw new InvalidOperationException("Unreadable trade stack");
+            return (item.Path, size);
+        }
 
-                dynamic cardTradeWindow = null;
-                try { cardTradeWindow = ui.CardTradeWindow; } catch { cardTradeWindow = null; }
-                if (IsVisibleElement(cardTradeWindow)) return true;
+        private bool CurrentSlotMatches(DumpItemTarget target)
+        {
+            var inventory = _plugin.GameController.IngameState.ServerData.PlayerInventories
+                .Select(x => x.Inventory).FirstOrDefault(inv =>
+                    inv != null && inv.InventSlot == ExileCore2.Shared.Enums.InventorySlotE.MainInventory1);
+            var slots = inventory?.InventorySlotItems;
+            if (slots == null || slots.Count != inventory.ItemCount || target.ItemAddress == 0) return false;
+            var slot = slots.FirstOrDefault(x => x != null && x.PosX == target.PosX && x.PosY == target.PosY);
+            if (slot?.Item == null || slot.Item.Address != target.ItemAddress ||
+                slot.SizeX != target.SizeX || slot.SizeY != target.SizeY ||
+                InventoryGridIgnoreHelper.IsIgnored(slot, _plugin.Settings.TpTrade.TradeDumpIgnoredCells) ||
+                Signature(slot.Item) != target.Signature) return false;
+            var rect = slot.GetClientRect();
+            return rect.Width > 0 && rect.Height > 0 &&
+                   Vector2.Distance(rect.Center + WindowOffset, target.ScreenCenter) <= 5;
+        }
 
-                // Captured PoE2 path from DevTree: IngameUi -> Children[83] is CardTradeWindow in this build.
-                var pathRoot = GetChild(ui, 83);
-                if (IsVisibleElement(pathRoot)) return true;
-
-                return false;
-            }
-            catch
-            {
-                return false;
-            }
+        private bool OfferMatches()
+        {
+            if (_expectedOfferCount <= 0 || !IsTradeWindowOpen()) return false;
+            var offered = _plugin.GameController.IngameState.IngameUi.TradeWindow.YourOffer;
+            if (offered?.Count != _expectedOfferCount) return false;
+            return FollowPolicy.SameOffer(_expectedItems, offered.Select(slot => Signature(slot.Item)));
         }
 
         private bool IsInventoryPanelVisible()
@@ -868,364 +951,6 @@ namespace Follower
             {
                 return false;
             }
-        }
-
-        private dynamic FindTradeAcceptButton()
-        {
-            try
-            {
-                dynamic ui = _plugin.GameController.IngameState?.IngameUi;
-                if (ui == null) return null;
-
-                // Captured hover path points at the clickable button itself:
-                // IngameUi -> 83 -> 3 -> 1 -> 0 -> 0 -> 5.
-                // Its child [0] is only the text node: "accept". Clicking the text node is unreliable,
-                // so we resolve the parent button and click its rectangle center.
-                var knownButton = GetChildPath(ui, new[] { 83, 3, 1, 0, 0, 5 });
-                if (IsVisibleElement(knownButton))
-                    return knownButton;
-
-                var knownText = GetChildPath(ui, new[] { 83, 3, 1, 0, 0, 5, 0 });
-                if (IsVisibleElement(knownText) && TextEquals(knownText, "accept"))
-                    return PreferClickableParent(knownText);
-
-                // Some ExileCore2 builds expose the same UI object in the dev tree, but Children.Count
-                // can be unreliable after the trade window has been reopened. A global PathFromRoot scan
-                // is slower, but it runs only during the final Accept click and reliably catches the
-                // captured button path: 83->3->1->0->0->5.
-                var pathButton = FindNodeByPathFromRoot(ui, "83->3->1->0->0->5", AcceptGlobalScanMaxNodes, AcceptGlobalScanMaxDepth);
-                if (IsVisibleElement(pathButton))
-                    return pathButton;
-
-                var pathText = FindNodeByPathFromRoot(ui, "83->3->1->0->0->5->0", AcceptGlobalScanMaxNodes, AcceptGlobalScanMaxDepth);
-                if (IsVisibleElement(pathText) && TextEquals(pathText, "accept"))
-                    return PreferClickableParent(pathText);
-
-                // Same path, but relative to CardTradeWindow / TradeWindow root if the root is exposed as a property.
-                dynamic root = null;
-                try { root = ui.CardTradeWindow; } catch { root = null; }
-                var relativeButton = GetChildPath(root, new[] { 3, 1, 0, 0, 5 });
-                if (IsVisibleElement(relativeButton))
-                    return relativeButton;
-
-                var relativeText = GetChildPath(root, new[] { 3, 1, 0, 0, 5, 0 });
-                if (IsVisibleElement(relativeText) && TextEquals(relativeText, "accept"))
-                    return PreferClickableParent(relativeText);
-
-                try { root = ui.TradeWindow; } catch { root = null; }
-                relativeButton = GetChildPath(root, new[] { 3, 1, 0, 0, 5 });
-                if (IsVisibleElement(relativeButton))
-                    return relativeButton;
-
-                relativeText = GetChildPath(root, new[] { 3, 1, 0, 0, 5, 0 });
-                if (IsVisibleElement(relativeText) && TextEquals(relativeText, "accept"))
-                    return PreferClickableParent(relativeText);
-
-                // First do a bounded scan of the trade root. If ExileCore2 exposes a stale or partial
-                // trade root after reopening trade, fall back to a full IngameUi scan. This is only done
-                // during the Accept phase, so the extra cost is negligible compared to missing the button.
-                root = GetTradeRoot(ui);
-                if (root != null)
-                {
-                    var scan = new AcceptScanState { MaxNodes = 5000, MaxDepth = 22, UiHeight = GetUiHeight(ui) };
-                    ScanForAccept(root, 0, scan);
-                    if (scan.AcceptNode != null)
-                        return scan.AcceptNode;
-                }
-
-                var globalScan = new AcceptScanState { MaxNodes = AcceptGlobalScanMaxNodes, MaxDepth = AcceptGlobalScanMaxDepth, UiHeight = GetUiHeight(ui) };
-                ScanForAccept(ui, 0, globalScan);
-                return globalScan.AcceptNode;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private dynamic GetTradeRoot(dynamic ui)
-        {
-            if (ui == null) return null;
-
-            dynamic root = null;
-            try { root = ui.CardTradeWindow; } catch { root = null; }
-            if (IsVisibleElement(root)) return root;
-
-            try { root = ui.TradeWindow; } catch { root = null; }
-            if (IsVisibleElement(root)) return root;
-
-            root = GetChild(ui, 83);
-            if (IsVisibleElement(root)) return root;
-
-            return null;
-        }
-
-        private void ScanForAccept(dynamic node, int depth, AcceptScanState state)
-        {
-            if (node == null || state.AcceptNode != null || state.NodesVisited >= state.MaxNodes || depth > state.MaxDepth)
-                return;
-
-            state.NodesVisited++;
-            if (!IsVisibleElement(node))
-                return;
-
-            if (TextEquals(node, "accept"))
-            {
-                state.AcceptNode = PreferClickableParent(node);
-                return;
-            }
-
-            if (LooksLikeAcceptButton(node))
-            {
-                state.AcceptNode = node;
-                return;
-            }
-
-            if (LooksLikeAcceptButtonGeometry(node, state.UiHeight))
-            {
-                state.AcceptNode = node;
-                return;
-            }
-
-            dynamic children = null;
-            try { children = node.Children; } catch { children = null; }
-            if (children == null) return;
-
-            var count = CountOf(children);
-            for (var i = 0; i < count; i++)
-            {
-                dynamic child = null;
-                try { child = children[i]; } catch { child = null; }
-                if (child == null) continue;
-                ScanForAccept(child, depth + 1, state);
-                if (state.AcceptNode != null || state.NodesVisited >= state.MaxNodes)
-                    return;
-            }
-        }
-
-        private bool ClickTradeAcceptFastPath()
-        {
-            try
-            {
-                if (_hasCachedAcceptScreenPoint && IsReasonablePoint(_cachedAcceptScreenPoint))
-                {
-                    _plugin.LogMessage($"TradeDump: using cached Accept click at {_cachedAcceptScreenPoint}.", 3);
-                    WriteAcceptDebug($"FASTPATH cachedAccept={FormatPoint(_cachedAcceptScreenPoint)} cursor={FormatPoint(Mouse.GetCursorPositionVector())} screen={FormatScreenBounds(GetCurrentScreenBounds())}");
-                    return ClickScreenPoint(_cachedAcceptScreenPoint, "TradeDump.AcceptCachedPoint");
-                }
-
-                var button = FindTradeAcceptButtonFast();
-                if (!IsVisibleElement(button))
-                {
-                    WriteAcceptDebug("FASTPATH direct Accept path not visible/found");
-                    return false;
-                }
-
-                var center = CenterOfElementOnScreen(button);
-                var client = CenterOfElementClient(button);
-                WriteAcceptDebug($"FASTPATH found button clientCenter={FormatPoint(client)} screenCenter={FormatPoint(center)} " +
-                                 $"buttonX={FloatPropertyOf(button, "X", -1):0.##} buttonY={FloatPropertyOf(button, "Y", -1):0.##} " +
-                                 $"buttonW={FloatPropertyOf(button, "Width", -1):0.##} buttonH={FloatPropertyOf(button, "Height", -1):0.##} " +
-                                 $"screen={FormatScreenBounds(GetCurrentScreenBounds())}");
-
-                if (!IsReasonablePoint(center))
-                    return false;
-
-                var clicked = ClickScreenPoint(center, "TradeDump.AcceptDirectPathCached");
-                if (clicked)
-                {
-                    _cachedAcceptScreenPoint = center;
-                    _hasCachedAcceptScreenPoint = true;
-                }
-                return clicked;
-            }
-            catch (Exception ex)
-            {
-                WriteAcceptDebug("FASTPATH exception: " + ex.Message);
-                return false;
-            }
-        }
-
-        private dynamic FindTradeAcceptButtonFast()
-        {
-            try
-            {
-                dynamic ui = _plugin.GameController.IngameState?.IngameUi;
-                if (ui == null) return null;
-
-                // Full path from the user's hover: IngameUi -> 83 -> 3 -> 1 -> 0 -> 0 -> 5.
-                var button = GetChildPath(ui, new[] { 83, 3, 1, 0, 0, 5 });
-                if (IsVisibleElement(button)) return button;
-
-                var text = GetChildPath(ui, new[] { 83, 3, 1, 0, 0, 5, 0 });
-                if (IsVisibleElement(text) && TextEquals(text, "accept"))
-                    return PreferClickableParent(text);
-
-                // Same thing, but relative to CardTradeWindow / TradeWindow if exposed as properties.
-                dynamic root = null;
-                try { root = ui.CardTradeWindow; } catch { root = null; }
-                button = GetChildPath(root, new[] { 3, 1, 0, 0, 5 });
-                if (IsVisibleElement(button)) return button;
-
-                text = GetChildPath(root, new[] { 3, 1, 0, 0, 5, 0 });
-                if (IsVisibleElement(text) && TextEquals(text, "accept"))
-                    return PreferClickableParent(text);
-
-                try { root = ui.TradeWindow; } catch { root = null; }
-                button = GetChildPath(root, new[] { 3, 1, 0, 0, 5 });
-                if (IsVisibleElement(button)) return button;
-
-                text = GetChildPath(root, new[] { 3, 1, 0, 0, 5, 0 });
-                if (IsVisibleElement(text) && TextEquals(text, "accept"))
-                    return PreferClickableParent(text);
-
-                return null;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        private bool ClickElement(dynamic node, string reason)
-        {
-            try
-            {
-                var center = CenterOfElementOnScreen(node);
-                if (!IsReasonablePoint(center))
-                    return false;
-
-                return ClickScreenPoint(center, reason);
-            }
-            catch (Exception ex)
-            {
-                _plugin.LogMessage("TradeDump: click element failed: " + ex.Message, 5);
-                return false;
-            }
-        }
-
-        private bool ClickTradeAcceptFallback()
-        {
-            try
-            {
-                if (!TryGetTradeAcceptFallbackPoint(out var point, out var source))
-                    return false;
-
-                _plugin.LogMessage($"TradeDump: using no-scan Accept click ({source}) at {point}.", 3);
-                return ClickScreenPoint(point, "TradeDump.AcceptFallback");
-            }
-            catch (Exception ex)
-            {
-                _plugin.LogMessage("TradeDump: accept fallback failed: " + ex.Message, 5);
-                return false;
-            }
-        }
-
-        private bool ClickScreenPoint(Vector2 center, string reason)
-        {
-            try
-            {
-                if (!IsReasonablePoint(center))
-                {
-                    WriteAcceptDebug($"CLICK skipped: unreasonable target={FormatPoint(center)} reason={reason}");
-                    return false;
-                }
-
-                ReleaseCtrlIfHeld();
-                ForceReleaseModifierKeys();
-                _plugin.PrepareForPluginMouseAction(reason + ".Prepare");
-
-                var before = Mouse.GetCursorPositionVector();
-                var guardBefore = Mouse.IsGuardLocked;
-                if (guardBefore)
-                {
-                    WriteAcceptDebug($"CLICK skipped: MouseGuard locked before click target={FormatPoint(center)} cursorBefore={FormatPoint(before)} reason={reason}");
-                    return false;
-                }
-
-                // Do the Accept click with raw SetCursorPos + explicit down/up instead of the helper.
-                // This gives us a reliable debug trail and avoids silent no-op paths inside guarded helpers.
-                var targetX = (int)Math.Round(center.X);
-                var targetY = (int)Math.Round(center.Y);
-                var setOk = Mouse.SetCursorPos(targetX, targetY);
-                Thread.Sleep(AcceptMoveSettleMs);
-
-                var afterMove = Mouse.GetCursorPositionVector();
-                var moveDistance = Vector2.Distance(afterMove, new Vector2(targetX, targetY));
-                if (!setOk || moveDistance > 12f)
-                {
-                    _plugin.CompletePluginMouseAction(reason + ".CompleteMoveFailed");
-                    WriteAcceptDebug($"CLICK move failed before button press target={targetX},{targetY} setCursorOk={setOk} cursorAfterMove={FormatPoint(afterMove)} moveDistance={moveDistance:0.0} reason={reason}");
-                    return false;
-                }
-
-                // Accept is a single low-frequency UI action, not a hot-path movement click.
-                // A short physical settle + hold makes the trade button register reliably on DPI-scaled/fullscreen-windowed setups.
-                Mouse.LeftMouseUp();
-                Thread.Sleep(10);
-                Mouse.LeftMouseDown();
-                Thread.Sleep(AcceptMouseDownMs);
-                Mouse.LeftMouseUp();
-                Thread.Sleep(25);
-
-                var afterClick = Mouse.GetCursorPositionVector();
-                _plugin.CompletePluginMouseAction(reason + ".Complete");
-
-                WriteAcceptDebug(
-                    $"CLICK reason={reason} target={targetX},{targetY} setCursorOk={setOk} " +
-                    $"cursorBefore={FormatPoint(before)} cursorAfterMove={FormatPoint(afterMove)} " +
-                    $"moveDistance={moveDistance:0.0} cursorAfterClick={FormatPoint(afterClick)} " +
-                    $"windowOffset={FormatPoint(WindowOffset)} tradeOpen={IsTradeWindowOpen()} inventoryVisible={IsInventoryPanelVisible()}");
-
-                return setOk && moveDistance <= 12f;
-            }
-            catch (Exception ex)
-            {
-                WriteAcceptDebug("CLICK exception: " + ex);
-                _plugin.LogMessage("TradeDump: screen click failed: " + ex.Message, 5);
-                return false;
-            }
-        }
-
-        private bool TryGetTradeAcceptFallbackPoint(out Vector2 screenPoint, out string source)
-        {
-            screenPoint = Vector2.Zero;
-            source = string.Empty;
-
-            dynamic ui = null;
-            try { ui = _plugin.GameController.IngameState?.IngameUi; } catch { ui = null; }
-
-            var bounds = GetCurrentScreenBounds();
-            var windowOffset = WindowOffset;
-
-            // X from the captured hover. Y must be adapted because ExileCore can report a 2560x1600 UI
-            // while WinAPI SetCursorPos works in a smaller DPI-virtualized coordinate space.
-            // In the user's debug, target Y=984 was clamped to Y=761, so the real button is near the screen bottom,
-            // not at ExileCore's raw Y coordinate.
-            var rawHover = new Vector2(CapturedAcceptCenterClientX, CapturedAcceptCenterClientY) + windowOffset;
-            var x = rawHover.X;
-            var y = rawHover.Y;
-
-            var bottomAnchoredY = bounds.Bottom - AcceptScreenBottomOffsetY;
-            if (y >= bounds.Bottom - 5)
-                y = bottomAnchoredY;
-
-            x = ClampFloat(x, bounds.Left + 5, bounds.Right - 5);
-            y = ClampFloat(y, bounds.Top + 5, bounds.Bottom - 5);
-
-            var point = new Vector2(x, y);
-            source = $"fixed hover X + screen-bottom Y fallback; rawHover={FormatPoint(rawHover)} bounds={FormatScreenBounds(bounds)} bottomOffset={AcceptScreenBottomOffsetY:0.##}";
-
-            WriteAcceptDebug(
-                $"POINT source={source} screen={FormatPoint(point)} windowOffset={FormatPoint(windowOffset)} " +
-                $"uiWidth={GetUiWidth(ui):0.##} uiHeight={GetUiHeight(ui):0.##} " +
-                $"tradeOpen={IsTradeWindowOpen()} inventoryVisible={IsInventoryPanelVisible()} cursor={FormatPoint(Mouse.GetCursorPositionVector())}");
-
-            if (!IsReasonablePoint(point))
-                return false;
-
-            screenPoint = point;
-            return true;
         }
 
         private int GetAcceptDelayAfterDumpMs()
@@ -1450,14 +1175,20 @@ namespace Follower
 
         private void Abort(string reason)
         {
-            ReleaseCtrlIfHeld();
+            Reset();
             _plugin.ReleaseAllPluginInputsNow(force: true, reason: "TradeDump.Abort.ReleaseFollowInputs");
             try { _plugin.LogMessage("TradeDump: aborted (" + reason + ").", 5); } catch { }
-            Reset();
         }
 
         private void Reset()
         {
+            if (_clickPhase == ClickPhase.AfterMouseDown) Mouse.LeftMouseUp();
+            ReleaseCtrlIfHeld();
+            _acceptButton = _acceptHoveredAt = 0;
+            _acceptPoint = default;
+            _expectedItems.Clear();
+            _tradeAddress = 0;
+            _expectedOfferCount = 0;
             _state = DumpState.Idle;
             _clickPhase = ClickPhase.None;
             _items.Clear();
@@ -1856,15 +1587,6 @@ namespace Follower
             BetweenItems
         }
 
-        private sealed class AcceptScanState
-        {
-            public dynamic AcceptNode;
-            public int NodesVisited;
-            public int MaxNodes;
-            public int MaxDepth;
-            public float UiHeight;
-        }
-
         private sealed class PathScanState
         {
             public string ExpectedPath;
@@ -1876,6 +1598,8 @@ namespace Follower
 
         private sealed class DumpItemTarget
         {
+            public long ItemAddress;
+            public (string Path, int Size) Signature;
             public int PosX;
             public int PosY;
             public int SizeX;

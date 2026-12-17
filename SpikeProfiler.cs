@@ -80,7 +80,7 @@ internal sealed class SpikeProfiler
         FlushBuffer();
     }
 
-    private bool IsEnabled => Safe(() => _plugin.Settings.Debug.EnableSpikeProfiler.Value, false);
+    private bool IsEnabled => _plugin.Settings?.Debug?.EnableSpikeProfiler?.Value == true;
 
     private void AppendSample(string scopeName, double elapsedMs, int thresholdMs, string kind)
     {

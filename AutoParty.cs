@@ -1,49 +1,89 @@
 
 using System;
-using System.Linq;
+using ExileCore2.PoEMemory.Elements;
+using ExileCore2.PoEMemory;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Threading;
+using System.Threading.Tasks;
 using ExileCore2;
 using ExileCore2.Shared;
 using ExileCore2.Shared.Enums;
 
 namespace Follower
 {
+    // Two UI reads separated by a hover. Only mouse-up runs independently of the render loop.
+    internal sealed class PopupClick
+    {
+        private Vector2 _point;
+        private long _hoveredAt;
+        private string _key;
+        private int _held;
+        public bool Hovering => _key != null;
+        public bool Held => Volatile.Read(ref _held) != 0;
+        public void CancelHover() => _key = null;
+
+        public bool Send(Follower plugin, Vector2 center, string key)
+        {
+            if (Held || Mouse.IsGuardLocked || !plugin.GameController.Window.IsForeground() ||
+                !Mouse.IsPointReasonable(center) || !float.IsFinite(center.LengthSquared()))
+            {
+                CancelHover();
+                return false;
+            }
+            long now = Environment.TickCount64;
+            if (_key == null)
+            {
+                plugin.PrepareForPluginMouseAction("Popup.Hover");
+                if (!Mouse.SetCursorPos((int)MathF.Round(center.X), (int)MathF.Round(center.Y))) return false;
+                _point = center;
+                _key = key;
+                _hoveredAt = now;
+                return false;
+            }
+            if (_key != key || now - _hoveredAt > 450 || Vector2.DistanceSquared(_point, center) > 16 ||
+                Vector2.DistanceSquared(Mouse.GetCursorPositionVector(), center) > 25)
+            {
+                CancelHover();
+                return false;
+            }
+            if (now - _hoveredAt < 35) return false;
+            CancelHover();
+            if (Mouse.LeftAlreadyDown()) return false;
+            Interlocked.Exchange(ref _held, 1);
+            try { Mouse.LeftMouseDown(); }
+            finally { _ = ReleaseAsync(); }
+            plugin.CompletePluginMouseAction("Popup.Click");
+            return true;
+        }
+
+        private async Task ReleaseAsync()
+        {
+            try { await Task.Delay(50).ConfigureAwait(false); }
+            finally
+            {
+                try { Mouse.LeftMouseUp(); }
+                finally { Volatile.Write(ref _held, 0); }
+            }
+        }
+    }
+
     internal sealed class AutoParty
     {
         private readonly Follower _plugin;
+        private readonly PopupClick _click = new();
+        internal bool HoldingButton => _click.Held;
+        internal void CancelHover() => _click.CancelHover();
+        private bool _visitedButton;
         private readonly AutoPartyScanDebugLogger _scanDebug;
         private DateTime _lastAttempt = DateTime.UtcNow.AddSeconds(-5);
         private DateTime _blockFollowUntilUtc = DateTime.MinValue;
+        private (long Row, long Button, InvitesPanelItemKind Kind, string Sender)? _sent;
+        private DateTime _sentAt;
         private const int InviteFollowBlockPaddingMs = 350;
 
 
-        private static readonly int[][] LegacyPartyToastAcceptPaths =
-        {
-            new[] { 100, 0, 0, 2, 0 },
-            new[] { 100, 0, 0, 2, 0, 0 },
-            new[] { 101, 0, 0, 2, 0 },
-            new[] { 101, 0, 0, 2, 0, 0 }
-        };
-
-        private static readonly int[][] LegacyTradeToastAcceptPaths =
-        {
-            new[] { 100, 0, 2, 0 },
-            new[] { 100, 0, 2, 0, 0 },
-            new[] { 101, 0, 2, 0 },
-            new[] { 101, 0, 2, 0, 0 }
-        };
-
-        private static readonly int[][] UpdatedToastAcceptFallbackPaths =
-        {
-            // PoE/ExileCore2 update 2026-06 moved the bottom-right invite toast from 100/101 to 102.
-            // Debug capture: IngameUi->102->1->0->2->0->0 Text="accept".
-            new[] { 102, 1, 0, 2, 0 },
-            new[] { 102, 1, 0, 2, 0, 0 }
-        };
-
-        private static readonly int[] ToastRootCandidates = { 100, 101, 102 };
+        private static readonly int[] ToastRootCandidates = { 107, 100, 101, 102 };
 
         public AutoParty(Follower plugin) { _plugin = plugin; _scanDebug = new AutoPartyScanDebugLogger(plugin); }
 
@@ -51,51 +91,49 @@ namespace Follower
 
         public bool IsFollowBlockedByInvite => DateTime.UtcNow < _blockFollowUntilUtc;
 
-        public void TickDebugHotkey()
+        public void TickDebugHotkey(string mode)
         {
             using var __profileScope = _plugin.ProfileScope("AutoParty.TickDebugHotkey");
-            try { _scanDebug.CaptureHoverContextHotkey(); }
+            try { _scanDebug.CaptureHoverContextHotkey(Status, mode); }
             catch (Exception ex) { try { _plugin.LogMessage("AutoParty hover context debug error: " + ex.Message, 5); } catch { } }
         }
-
-        private dynamic Ingame => _plugin.GameController.IngameState;
-        private dynamic UI => _plugin.GameController.IngameState?.IngameUi;
 
         public bool Tick()
         {
             using var __profileScope = _plugin.ProfileScope("AutoParty.Tick.Total");
             var s = _plugin.Settings;
-            Status = "Idle";
+
             if (!s.Enable)
                 return false;
 
             var now = DateTime.UtcNow;
             var pollMs = Math.Max(200, s.TpTrade.AutoPartyPollMs.Value);
-            if ((now - _lastAttempt).TotalMilliseconds < pollMs)
+            if (_click.Held) return true;
+            if (!_click.Hovering && (now - _lastAttempt).TotalMilliseconds < pollMs)
             {
-                if (IsFollowBlockedByInvite)
-                {
-                    Status = "invite/trade popup visible; follow blocked";
-                    return true;
-                }
-
-                return false;
+                return IsFollowBlockedByInvite;
             }
 
             _lastAttempt = now;
+            _visitedButton = false;
 
             try
             {
-                var acceptParty = s.TpTrade.AutoAcceptParty.Value;
-                var acceptTrade = s.TpTrade.AutoAcceptTrade.Value;
+                bool following = s.General.IsFollowEnabled.Value;
+                bool acceptParty = s.TpTrade.AutoAcceptParty.Value &&
+                    (following || s.TpTrade.AcceptPartyWhenStopped.Value);
+                bool acceptTrade = following && s.TpTrade.AutoAcceptTrade.Value;
+                if (!acceptParty && !acceptTrade)
+                {
+                    Status = following ? "Invites disabled" : "Follow off, party invites disabled";
+                    return false;
+                }
+                Status = "No matching invite";
                 var accepted = TryAcceptInvites(acceptParty, acceptTrade);
                 var blocked = IsFollowBlockedByInvite;
-                Status = accepted
-                    ? "accepted invite/trade popup"
-                    : blocked
-                        ? "invite/trade popup visible; follow blocked"
-                        : "scanned, no matching popup";
-                return accepted || blocked;
+                if (accepted) Status = "Invite click sent";
+                if (_click.Hovering) Status = "Checking invitation after hover";
+                return accepted || blocked || _click.Hovering;
             }
             catch (Exception ex)
             {
@@ -103,30 +141,12 @@ namespace Follower
                 _plugin.LogMessage($"AutoParty error: {ex.Message}", 5);
             }
 
-            return IsFollowBlockedByInvite;
-        }
-
-        private static System.Collections.Generic.IReadOnlyList<string> GetAllowedInviters(FollowerSettings s)
-        {
-            var list = new System.Collections.Generic.List<string>();
-            try
+            finally
             {
-                // Single source of truth: every module uses General -> Leader name.
-                // Auto party/trade no longer has its own invite whitelist field.
-                var leader = s.General.LeaderName?.Value;
-                if (!string.IsNullOrWhiteSpace(leader)) list.Add(leader.Trim());
+                if (!_visitedButton) _click.CancelHover();
+                _scanDebug.Decision(Status);
             }
-            catch { }
-            return list;
-        }
-
-        private static bool TextMatchesAny(string text, System.Collections.Generic.IReadOnlyList<string> names)
-        {
-            if (string.IsNullOrEmpty(text) || names == null || names.Count == 0) return false;
-            foreach (var n in names)
-                if (!string.IsNullOrEmpty(n) && text.IndexOf(n, System.StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-            return false;
+            return IsFollowBlockedByInvite;
         }
 
         private bool TryAcceptInvites(bool acceptParty, bool acceptTrade)
@@ -136,14 +156,8 @@ namespace Follower
             _scanDebug.BeginTick(acceptParty, acceptTrade);
             try
             {
-                // Prefer the small popup accept; fallback to Social panel accept.
                 ok = FindAndClickPopupAccept(acceptParty, acceptTrade);
                 _scanDebug.Event("TryAcceptInvites", "Popup scan result=" + ok);
-                if (!ok)
-                {
-                    ok = FindAndClickSocialAccept(acceptParty, acceptTrade);
-                    _scanDebug.Event("TryAcceptInvites", "Social scan result=" + ok);
-                }
                 return ok;
             }
             finally
@@ -170,253 +184,333 @@ namespace Follower
             }
         }
 
-        private bool InSameAreaAsLeader()
-        {
-            var leaderName = _plugin.Settings.General.LeaderName.Value?.Trim();
-            if (string.IsNullOrEmpty(leaderName)) return true;
-
-            try
-            {
-                var ent = _plugin.GameController.Entities
-                    .Where(x => x.Type == EntityType.Player)
-                    .FirstOrDefault(x =>
-                    {
-                        try
-                        {
-                            var comp = x.GetComponent<ExileCore2.PoEMemory.Components.Player>();
-                            return comp != null && string.Equals(comp.PlayerName, leaderName, StringComparison.OrdinalIgnoreCase);
-                        }
-                        catch { return false; }
-                    });
-
-                return ent != null;
-            }
-            catch { return true; }
-        }
-
-        private void TryTeleportToLeader()
-        {
-            var leaderName = _plugin.Settings.General.LeaderName.Value?.Trim();
-            if (string.IsNullOrEmpty(leaderName)) return;
-            if (InSameAreaAsLeader()) return;
-
-            try
-            {
-                var area = _plugin.GameController.Area.CurrentArea;
-                bool safePlace = false;
-                try { safePlace = area.IsTown || area.IsHideout || (area.Name?.IndexOf("Hideout", StringComparison.OrdinalIgnoreCase) >= 0); } catch { }
-                if (!safePlace) return;
-            }
-            catch { return; }
-
-            // Try to locate Social/Party and click a "Visit/Join/Go to/Hideout" button near leader name
-            try
-            {
-                dynamic social = null;
-                try { social = UI?.Social; } catch { }
-                if (social == null) try { social = UI?.SocialElement; } catch { }
-                if (social == null) social = UI;
-
-                ClickJoinNearLeaderName(social, leaderName);
-            }
-            catch { }
-        }
-
-        private void ClickJoinNearLeaderName(dynamic root, string leaderName)
-        {
-            if (root == null) return;
-
-            bool clicked = false;
-                bool inviterMatched = false;
-                var allowed = GetAllowedInviters(_plugin.Settings);
-
-                bool Visible(dynamic n)
-            {
-                try { return (bool)n.IsVisible; } catch { return false; }
-            }
-            string TextOf(dynamic n)
-            {
-                try { return (string)n.Text; } catch { return null; }
-            }
-
-            void Scan(dynamic node, string path)
-            {
-                if (node == null || clicked) return;
-                _scanDebug.Node("ClickJoinNearLeaderName", 0, path, node, "visit");
-                if (!Visible(node)) return;
-
-                var txt = TextOf(node);
-                if (!string.IsNullOrEmpty(txt) && txt.IndexOf(leaderName, StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    dynamic parent = node;
-                    try { parent = node.Parent; } catch { }
-                    if (parent == null) parent = node;
-
-                    dynamic kids = null;
-                    try { kids = parent.Children; } catch { }
-                    if (kids != null)
-                    {
-                        int n = 0; try { n = (int)kids.Count; } catch { }
-                        for (int i = 0; i < n; i++)
-                        {
-                            dynamic ch = null; try { ch = kids[i]; } catch { }
-                            if (ch == null || !Visible(ch)) continue;
-                            var bt = TextOf(ch);
-                            if (!string.IsNullOrEmpty(bt) && (
-                                    bt.IndexOf("visit", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    bt.IndexOf("join", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    bt.IndexOf("go to", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    bt.IndexOf("hideout", StringComparison.OrdinalIgnoreCase) >= 0))
-                            {
-                                try
-                                {
-                                    var r = ch.GetClientRect();
-                                    var c = new Vector2(r.Center.X, r.Center.Y);
-                                    _plugin.PrepareForPluginMouseAction("AutoParty.JoinVisit.Click.Prepare");
-                                    Mouse.SetCursorPosAndLeftClick(c, 0);
-                                    _plugin.CompletePluginMouseAction("AutoParty.JoinVisit.Click.Complete");
-                                    _plugin.LogMessage("AutoParty: clicked join/visit near leader.", 1);
-                                    clicked = true;
-                                    return;
-                                }
-                                catch { }
-                            }
-                        }
-                    }
-                }
-
-                dynamic children = null;
-                try { children = node.Children; } catch { }
-                if (children == null) return;
-                int count = 0; try { count = (int)children.Count; } catch { }
-                for (int i = 0; i < count; i++)
-                {
-                    dynamic ch = null; try { ch = children[i]; } catch { }
-                    if (ch == null) continue;
-                    Scan(ch, path + "->" + i);
-                    if (clicked) return;
-                }
-            }
-
-            Scan(root, "root");
-        }
-
-        // === Fast, bounded AutoParty accept based on captured UI paths ===
-
         private bool FindAndClickPopupAccept(bool acceptParty, bool acceptTrade)
         {
-            using var __profileScope = _plugin.ProfileScope("AutoParty.FindAndClickPopupAccept");
-            try
+            using var scope = _plugin.ProfileScope("AutoParty.FindAndClickPopupAccept");
+            var ui = _plugin.GameController.IngameState?.IngameUi;
+            if (ui == null || ui.TradeWindow?.IsVisible == true)
             {
-                dynamic ui = UI;
-                if (ui == null) return false;
-
-                // Known PoE2 bottom-right invite toast paths captured from DevTree/F10.
-                // The top-level toast index is not stable across UI scale/resolution/session:
-                //   older dumps: IngameUi->100
-                //   previous update: IngameUi->101
-                //   2026-06 debug: IngameUi->102->1->0->2->0->0 Text="accept"
-                // Keep the hot path cheap: direct known paths first, then a bounded scan only
-                // inside observed toast roots. No whole-IngameUi recursive scan.
-                if (acceptParty && TryClickKnownToastAcceptPaths(ui, LegacyPartyToastAcceptPaths, "KnownPartyToast"))
-                    return true;
-
-                if (acceptTrade && TryClickKnownToastAcceptPaths(ui, LegacyTradeToastAcceptPaths, "KnownTradeToast"))
-                    return true;
-
-                if (TryAcceptFromKnownToastRoots(ui, acceptParty, acceptTrade))
-                    return true;
-
-                // Last-resort compatibility path for the latest captured toast layout. This is
-                // intentionally after the validated scan, because the updated toast can be reused
-                // for party and trade and its invitation text may be absent from hover-only dumps.
-                if ((acceptParty || acceptTrade) && TryClickKnownToastAcceptPaths(ui, UpdatedToastAcceptFallbackPaths, "KnownUpdatedToast102"))
-                    return true;
-
+                Status = ui == null ? "UI unavailable" : "Trade window already open";
                 return false;
             }
-            catch (Exception ex)
+            var settings = _plugin.Settings;
+            string leader = settings.General.LeaderName?.Value?.Trim();
+            if (string.IsNullOrWhiteSpace(leader) || leader.Contains('#'))
             {
-                _plugin.LogMessage("FindAndClickPopupAccept error: " + ex.Message, 1);
-                return false;
-            }
-        }
-
-        private bool TryAcceptFromKnownToastRoots(dynamic ui, bool acceptParty, bool acceptTrade)
-        {
-            using var __profileScope = _plugin.ProfileScope("AutoParty.TryAcceptFromKnownToastRoots");
-            if (ui == null) return false;
-
-            // Keep this deliberately tiny. These are the only roots observed for the bottom-right toast.
-            for (int i = 0; i < ToastRootCandidates.Length; i++)
-            {
-                int rootIndex = ToastRootCandidates[i];
-                dynamic toastRoot = GetChild(ui, rootIndex);
-                if (toastRoot != null && TryAcceptFromToastRoot(toastRoot, "IngameUi->" + rootIndex, acceptParty, acceptTrade))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private bool TryClickKnownToastAcceptPaths(dynamic ui, int[][] paths, string sourcePrefix)
-        {
-            using var __profileScope = _plugin.ProfileScope("AutoParty.TryClickKnownToastAcceptPaths." + sourcePrefix);
-            if (ui == null || paths == null) return false;
-
-            for (int i = 0; i < paths.Length; i++)
-            {
-                if (TryClickKnownToastAcceptPath(ui, paths[i], sourcePrefix + "#" + i.ToString(System.Globalization.CultureInfo.InvariantCulture)))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private bool TryClickKnownToastAcceptPath(dynamic ui, int[] path, string source)
-        {
-            using var __profileScope = _plugin.ProfileScope("AutoParty.TryClickKnownToastAcceptPath." + source);
-            dynamic node = GetChildPath(ui, path);
-            if (node == null || !IsVisible(node))
-            {
-                _scanDebug.Event(source, "known path not visible path=" + FormatPath(path));
+                Status = "Set Leader name to a character nickname";
                 return false;
             }
 
-            if (!LooksLikeAcceptButton(node))
+            // Correlate ExileCore metadata with the notification that owns the Accept button.
+            InvitesPanelItem row = null;
+            InvitesPanel panel;
+            try { panel = ui.InvitesPanel; }
+            catch { panel = null; }
+            if (panel != null && panel.Address != 0 && panel.IsVisible)
             {
-                _scanDebug.Event(source, "known path visible but not an accept button path=" + FormatPath(path) + " text=" + NormalizeText(TextOf(node)));
+                List<InvitesPanelItem> rows;
+                try { rows = panel.Invites; }
+                catch { rows = null; }
+                if (rows != null)
+                {
+                    foreach (var item in rows)
+                    {
+                        if (item == null || item.Address == 0) { Status = "Invalid invite row"; return false; }
+                        if (!item.IsVisible) continue;
+                        // Some builds include the leave-party notice in the list of invitations.
+                        if ((item.Kind == InvitesPanelItemKind.None || item.Kind == InvitesPanelItemKind.Other) &&
+                            (FollowPolicy.Same(Caption(item), "You have left the party") ||
+                             FollowPolicy.Same(Caption(VisibleChild(item, 0)), "You have left the party") ||
+                             FollowPolicy.Same(item.ActionText?.TrimEnd('.'), "You have left the party"))) continue;
+                        if (row != null)
+                        {
+                            Status = "Multiple invitations, accept manually";
+                            return false;
+                        }
+                        row = item;
+                    }
+                }
+            }
+
+            var roots = ui.Children;
+            var notifications = roots?.Count > 107 ? roots[107] : null;
+            // IngameUi child indices change between game sessions. Only resolve a
+            // live card, never reuse a button or sender from an earlier frame.
+            var match = LocateCard(roots);
+            if (match.Ambiguous)
+            {
+                Status = "Multiple invitations or incomplete UI, accept manually";
+                return false;
+            }
+            if (match.Card != null)
+            {
+                _scanDebug.Event("InviteCard", "IngameUi->" + match.Index);
+                return TryNotificationCard(match.Card, match.Index, row, leader, acceptParty, acceptTrade);
+            }
+
+            if (row != null)
+            {
+                bool sent = TryPanelItem(row, leader, acceptParty, acceptTrade);
+                if (sent || _visitedButton) return sent;
+                if (row.Kind == InvitesPanelItemKind.Guild || row.Kind == InvitesPanelItemKind.Friend ||
+                    row.AcceptButton != null || row.DeclineButton != null ||
+                    notifications == null || panel.Address != notifications.Address) return false;
+                if (!string.IsNullOrWhiteSpace(row.Name) && !FollowPolicy.Same(row.Name, leader)) return false;
+            }
+
+            _sent = null;
+            return TryAcceptFromKnownToastRoots(ui, panel, row, leader, acceptParty, acceptTrade);
+        }
+
+        private static Element VisibleChild(Element parent, int index)
+        {
+            if (parent == null || !parent.IsVisible || parent.ChildCount > 32) return null;
+            var children = parent.Children;
+            if (children == null || index >= children.Count) return null;
+            var child = children[index];
+            return child?.IsVisible == true ? child : null;
+        }
+
+        private static string Caption(Element node) =>
+            node == null ? string.Empty : NormalizeText(TextOf(node)).TrimEnd('.', '!', ':');
+
+        // Probe only the two known layouts, with no subtree walk of unrelated panels.
+        // Look up child counts before materialising collections (chat, map, inventory).
+        internal static (Element Card, int Index, bool Ambiguous) LocateCard(IList<Element> roots)
+        {
+            if (roots == null) return (null, -1, false);
+            if (roots.Count > 512) return (null, -1, true);
+            int foundAt = -1;
+            Element found = null;
+            for (int i = 0; i < roots.Count; i++)
+            {
+                try
+                {
+                    var root = roots[i];
+                    if (root == null || root.Address == 0) continue;
+                    if (root.ChildCount is < 1 or > 16 || !root.IsVisible) continue;
+                    var entries = root.Children;
+                    if (entries == null || entries.Count > 16) continue;
+                    int interactive = 0;
+                    Element card = null;
+                    foreach (var entry in entries)
+                    {
+                        if (entry == null || entry.Address == 0) continue;
+                        var count = entry.ChildCount;
+                        if ((count != 1 && count is < 3 or > 6) || !entry.IsVisible) continue;
+                        var body = count == 1 ? VisibleChild(entry, 0) : entry;
+                        if (body == null || body.Address == 0 || body.ChildCount is < 3 or > 6) continue;
+                        var header = VisibleChild(body, 0);
+                        if (header == null || header.ChildCount is < 2 or > 8) continue;
+                        string action = Caption(VisibleChild(header, 1));
+                        if (FollowPolicy.Same(action, "sent a party invite") ||
+                            FollowPolicy.Same(action, "sent a trade request"))
+                        {
+                            card = body;
+                            interactive++;
+                        }
+                        else
+                        {
+                            var controls = VisibleChild(body, 2);
+                            if (controls?.ChildCount == 2 &&
+                                FollowPolicy.Same(Caption(VisibleChild(VisibleChild(controls, 0), 0)), "accept"))
+                                interactive++;
+                        }
+                    }
+                    if (card == null) continue;
+                    if (interactive != 1 || (found != null && found.Address != card.Address))
+                        return (card, i, true);
+                    found = card;
+                    foundAt = i;
+                }
+                catch
+                {
+                    // A disappearing panel could hide a second invite. Retry on the next poll.
+                    return (null, i, true);
+                }
+            }
+            return (found, foundAt, false);
+        }
+
+        private bool TryNotificationCard(Element card, int index, InvitesPanelItem row, string leader,
+            bool partyEnabled, bool tradeEnabled)
+        {
+            var header = VisibleChild(card, 0);
+            string actionText = Caption(VisibleChild(header, 1));
+            bool party = FollowPolicy.Same(actionText, "sent a party invite");
+            if (!party && !FollowPolicy.Same(actionText, "sent a trade request")) return false;
+            var kind = party ? InvitesPanelItemKind.Party : InvitesPanelItemKind.Trade;
+            if (!(party ? partyEnabled : tradeEnabled)) { Status = kind + " invites disabled"; return false; }
+
+            var details = VisibleChild(VisibleChild(VisibleChild(VisibleChild(card, 1), 0), 0), 0);
+            // Only the character row identifies the leader. The header is an account tag.
+            var character = VisibleChild(details, 0);
+            string name = character == null ? string.Empty : NormalizeText(TextOf(character));
+            if (!FollowPolicy.Same(name, leader))
+            {
+                Status = "Card sender mismatch, check Leader name";
+                return false;
+            }
+            if (row != null && !MetadataMatches(row, kind, leader))
+            {
+                Status = "Card and invite metadata disagree";
+                return false;
+            }
+            var controls = VisibleChild(card, 2);
+            var accept = VisibleChild(VisibleChild(controls, 0), 0);
+            var decline = VisibleChild(VisibleChild(controls, 1), 0);
+            if (!FollowPolicy.Same(Caption(accept), "accept") ||
+                !FollowPolicy.Same(Caption(decline), "decline") || accept.Address == 0 ||
+                decline.Address == 0 || accept.Address == decline.Address)
+            {
+                Status = "Waiting for separate Accept and Decline";
                 return false;
             }
 
-            MarkFollowBlockedForInvite(source);
-            return ClickNode(node, "IngameUi->" + FormatPath(path), source);
+            var key = (card.Address, accept.Address, kind, name);
+            if (_sent == key && (DateTime.UtcNow - _sentAt).TotalMilliseconds < 2000)
+            {
+                Status = "Waiting for popup to close";
+                return false;
+            }
+            Status = "Checking " + kind + " card";
+            if (!ClickNode(accept, $"{index}.{card.Address}.{kind}.{name}", "InviteCard"))
+                return false;
+            _sent = key;
+            _sentAt = DateTime.UtcNow;
+            MarkFollowBlockedForInvite("InviteCard");
+            return true;
         }
 
-        private bool TryAcceptFromToastRoot(dynamic root, string rootPath, bool acceptParty, bool acceptTrade)
+        private static bool MetadataMatches(InvitesPanelItem row, InvitesPanelItemKind kind,
+            string leader)
         {
-            using var __profileScope = _plugin.ProfileScope("AutoParty.TryAcceptFromToastRoot");
-            if (root == null) return false;
-            if (!IsVisible(root)) return false;
+            if (row.Kind != kind && row.Kind != InvitesPanelItemKind.None &&
+                row.Kind != InvitesPanelItemKind.Other) return false;
+            if (!string.IsNullOrWhiteSpace(row.Name) && !row.Name.Contains('#') &&
+                !FollowPolicy.Same(row.Name, leader)) return false;
+            var action = NormalizeText(row.ActionText);
+            return kind == InvitesPanelItemKind.Party ? !ContainsTradeRequestText(action) : !ContainsPartyInviteText(action);
+        }
 
-            var allowed = GetAllowedInviters(_plugin.Settings);
-            var state = new ToastScanState();
+        private bool TryPanelItem(InvitesPanelItem row, string leader, bool party, bool trade)
+        {
+            var kind = row.Kind;
+            if (kind == InvitesPanelItemKind.None || kind == InvitesPanelItemKind.Other)
+            {
+                string action = NormalizeText(row.ActionText);
+                bool isParty = ContainsPartyInviteText(action);
+                bool isTrade = ContainsTradeRequestText(action);
+                if (isParty != isTrade && (FollowPolicy.InviteLabel(action) ||
+                    FollowPolicy.Sender(action, leader)))
+                    kind = isParty ? InvitesPanelItemKind.Party : InvitesPanelItemKind.Trade;
+            }
+            if (kind != InvitesPanelItemKind.Party && kind != InvitesPanelItemKind.Trade)
+            {
+                Status = "Unsupported invite type";
+                return false;
+            }
+            if (kind == InvitesPanelItemKind.Party ? !party : !trade)
+            {
+                Status = kind + " invites disabled";
+                return false;
+            }
+            var name = NormalizeText(row.Name);
+            if (!FollowPolicy.Same(name, leader))
+            {
+                Status = "Sender mismatch, check Leader name";
+                _scanDebug.Event("InvitesPanel", Status);
+                return false;
+            }
 
-            ScanToast(root, rootPath, 0, state, allowed, maxDepth: 6, maxNodes: 40);
+            var button = row.AcceptButton;
+            if (button == null || button.Address == 0 || !button.IsVisible ||
+                row.DeclineButton?.Address == button.Address)
+            {
+                Status = "No distinct Accept button";
+                return false;
+            }
 
+            string label = NormalizeText(TextOf(button));
+            if (FollowPolicy.Same(label, "Decline") || FollowPolicy.Same(label, "Reject") ||
+                FollowPolicy.Same(label, "Cancel"))
+            {
+                Status = "Unexpected button label";
+                return false;
+            }
+            var key = (row.Address, button.Address, kind, leader);
+            if (_sent == key && (DateTime.UtcNow - _sentAt).TotalMilliseconds < 2000)
+            {
+                Status = "Waiting for popup to close";
+                return false;
+            }
+            if (Mouse.IsGuardLocked) return false;
+            Status = "Waiting for valid Accept button";
+            if (!ClickNode(button, "InvitesPanel." + kind + ".AcceptButton", "InvitesPanel")) return false;
+            _sent = key;
+            _sentAt = DateTime.UtcNow;
+            MarkFollowBlockedForInvite("InvitesPanel");
+            return true;
+        }
+
+        private bool TryAcceptFromKnownToastRoots(dynamic ui, InvitesPanel panel, InvitesPanelItem row, string leader, bool acceptParty, bool acceptTrade)
+        {
+            using var scope = _plugin.ProfileScope("AutoParty.TryAcceptFromKnownToastRoots");
+            ToastScanState candidate = null;
+            bool usePanel = panel != null && panel.Address != 0 && panel.IsVisible;
+            bool panel107 = usePanel && GetChild(ui, 107)?.Address == panel.Address;
+            for (int i = usePanel && !panel107 ? -1 : 0; i < ToastRootCandidates.Length; i++)
+            {
+                int index = i < 0 ? -1 : ToastRootCandidates[i];
+                dynamic root = i < 0 ? panel : GetChild(ui, index);
+                if (root == null || !IsVisible(root)) continue;
+                if (i >= 0 && index != 107 && usePanel && (long)root.Address == panel.Address) continue;
+                if (index == 107 && GetCount(GetChildren(root)) > 1)
+                {
+                    int visible = 0;
+                    foreach (var child in root.Children)
+                        if (child != null && IsVisible(child) && ++visible > 1)
+                        {
+                            Status = "Multiple notifications, accept manually";
+                            return false;
+                        }
+                }
+                var scan = new ToastScanState();
+                ScanToast(root, i < 0 ? "InvitesPanel" : "IngameUi->" + index, 0, scan, leader, maxDepth: 8, maxNodes: 40);
+                if (scan.InviteCount == 0 && scan.AcceptCount == 0) continue;
+                if (candidate != null || scan.Truncated || scan.NodesVisited >= 40) return false;
+                candidate = scan;
+            }
+            if (candidate == null) return false;
+            var state = candidate;
+            string rootPath = state.AcceptPath ?? "Unknown";
+            if (row != null && (!rootPath.StartsWith("IngameUi->107->", StringComparison.Ordinal) ||
+                !MetadataMatches(row, state.PartyInviteFound ? InvitesPanelItemKind.Party : InvitesPanelItemKind.Trade,
+                    leader)))
+                return false;
             bool inviteVisible = state.PartyInviteFound || state.TradeRequestFound;
             bool wantedInvite = (acceptParty && state.PartyInviteFound) || (acceptTrade && state.TradeRequestFound);
 
-            if (inviteVisible)
+            // Accept split name and action only within the observed single-card layout.
+            const string card = "IngameUi->107->0->0";
+            static bool InHeader(string path) => path == card || path == card + "->0" || path == card + "->1" ||
+                path.StartsWith(card + "->0->", StringComparison.Ordinal) || path.StartsWith(card + "->1->", StringComparison.Ordinal);
+            bool sameCard = state.AcceptPath == card + "->2->0->0" &&
+                state.SenderParent != null && state.InviteParent != null &&
+                InHeader(state.SenderParent) && InHeader(state.InviteParent);
+            bool senderBound = state.InlineSender || (sameCard && !state.UnknownText) ||
+                (state.SenderParent != null && state.SenderParent == state.InviteParent && !state.UnknownText);
+            bool allowByName = senderBound && !state.ForeignSender && state.InviteCount == 1 &&
+                state.PartyInviteFound != state.TradeRequestFound &&
+                state.AcceptCount == 1 && state.NodesVisited < 40 && !state.Truncated;
+            if (inviteVisible && allowByName && wantedInvite)
                 MarkFollowBlockedForInvite("DirectToast");
 
-            // Current ExileCore2 toast exposes account/realm names inconsistently (for example
-            // TheFryX#3718 while settings contain TheFry_BMs). Preserve the original working
-            // behaviour: once the toast itself contains a party/trade invite and an accept button, click it.
-            bool allowByName = true;
-
-            if (!wantedInvite || !allowByName || state.AcceptNode == null)
+            if (!wantedInvite || !allowByName || state.AcceptNode == null || Mouse.IsGuardLocked)
             {
+                Status = !inviteVisible ? "Accept found, unknown invitation text" :
+                    !wantedInvite ? "Invite type disabled" : !senderBound || state.ForeignSender ?
+                    "Unverified sender, check Leader name" : "Ambiguous or blocked invite";
                 _scanDebug.Event("DirectToast", "skip " + rootPath +
                     " party=" + state.PartyInviteFound +
                     " trade=" + state.TradeRequestFound +
@@ -427,24 +521,33 @@ namespace Follower
                 return false;
             }
 
-            return ClickNode(state.AcceptNode, state.AcceptPath, "DirectToast");
+            return ClickNode(state.AcceptNode, state.AcceptPath + (state.PartyInviteFound ? ".Party" : ".Trade"), "DirectToast");
+        }
+
+        private static string ParentPath(string path)
+        {
+            int index = path.LastIndexOf("->", StringComparison.Ordinal);
+            return index < 0 ? null : path.Substring(0, index);
         }
 
         private sealed class ToastScanState
         {
             public bool PartyInviteFound;
             public bool TradeRequestFound;
-            public bool AllowedNameSeen;
+            public bool AllowedNameSeen, ForeignSender, InlineSender, UnknownText;
+            public string SenderParent, InviteParent;
             public bool AnyPlayerLikeTextSeen;
             public dynamic AcceptNode;
             public string AcceptPath;
-            public int NodesVisited;
+            public int NodesVisited, InviteCount, AcceptCount;
+            public bool Truncated;
         }
 
-        private void ScanToast(dynamic node, string path, int depth, ToastScanState state, IReadOnlyList<string> allowed, int maxDepth, int maxNodes)
+        private void ScanToast(dynamic node, string path, int depth, ToastScanState state, string leader, int maxDepth, int maxNodes)
         {
             using var __profileScope = _plugin.ProfileScope("AutoParty.ScanToast");
-            if (node == null || state.NodesVisited >= maxNodes || depth > maxDepth) return;
+            if (node == null) return;
+            if (state.NodesVisited >= maxNodes || depth > maxDepth) { state.Truncated = true; return; }
             state.NodesVisited++;
 
             _scanDebug.Node("DirectToast", depth, path, node, "bounded visit");
@@ -452,18 +555,32 @@ namespace Follower
             if (!IsVisible(node)) return;
 
             string text = TextOf(node);
-            string clean = NormalizeText(text);
+            string clean = NormalizeText(text).TrimEnd('.', '!', ':');
             if (!string.IsNullOrEmpty(clean))
             {
-                if (TextMatchesAny(clean, allowed))
+                bool matches = FollowPolicy.Sender(clean, leader);
+                bool invite = ContainsPartyInviteText(clean) || ContainsTradeRequestText(clean);
+                if (matches)
                 {
                     state.AllowedNameSeen = true;
+                    if (invite) state.InlineSender = true;
+                    else state.SenderParent = ParentPath(path);
                     _scanDebug.Reaction("DirectToast", "ALLOWED_NAME", path, node, clean, "");
                 }
 
                 if (LooksLikePlayerName(clean))
                     state.AnyPlayerLikeTextSeen = true;
 
+                if (!matches && !invite && !FollowPolicy.Same(clean, "Accept") &&
+                    !FollowPolicy.Same(clean, "Decline") && !FollowPolicy.Same(clean, "Reject") && !FollowPolicy.Same(clean, "Cancel") && !FollowPolicy.Same(clean, "Ignore"))
+                    state.UnknownText = true;
+                if (invite)
+                {
+                    state.InviteCount++;
+                    state.InviteParent = ParentPath(path);
+                    if (!matches && !FollowPolicy.InviteLabel(clean))
+                        state.ForeignSender = true;
+                }
                 if (ContainsPartyInviteText(clean))
                 {
                     state.PartyInviteFound = true;
@@ -476,8 +593,9 @@ namespace Follower
                     _scanDebug.Reaction("DirectToast", "TRADE_REQUEST", path, node, clean, "");
                 }
 
-                if (state.AcceptNode == null && LooksLikeAcceptButton(node))
+                if (clean.Equals("accept", StringComparison.OrdinalIgnoreCase))
                 {
+                    state.AcceptCount++;
                     state.AcceptNode = node;
                     state.AcceptPath = path;
                     _scanDebug.Reaction("DirectToast", "ACCEPT_NODE", path, node, clean, "captured visible accept button");
@@ -493,7 +611,7 @@ namespace Follower
                 dynamic child = null;
                 try { child = children[i]; } catch { }
                 if (child == null) continue;
-                ScanToast(child, path + "->" + i, depth + 1, state, allowed, maxDepth, maxNodes);
+                ScanToast(child, path + "->" + i, depth + 1, state, leader, maxDepth, maxNodes);
                 if (state.NodesVisited >= maxNodes) return;
             }
         }
@@ -510,17 +628,15 @@ namespace Follower
                     return false;
                 }
 
-                _plugin.PrepareForPluginMouseAction("AutoParty.ClickNode.Prepare");
-                try
-                {
-                    Mouse.SetCursorPosAndLeftClick(center, 0);
-                }
-                finally
-                {
-                    _plugin.CompletePluginMouseAction("AutoParty.ClickNode.Complete");
-                }
+                var window = _plugin.GameController.Window.GetWindowRectangle();
+                center += window.Location;
+                if (!window.Contains(center.X, center.Y) || Mouse.IsGuardLocked) return false;
+                _visitedButton = true;
+                var settings = _plugin.Settings;
+                string key = $"{path}|{node.Address}|{settings.General.LeaderName.Value}";
+                if (!_click.Send(_plugin, center, key)) return false;
 
-                _plugin.LogMessage("AutoParty: accepted invite (" + source + ").", 1);
+                _plugin.LogMessage("AutoParty: sent Accept click (" + source + ").", 1);
                 _scanDebug.Event(source, "CLICK accept path=" + path + " center=" + center);
                 _scanDebug.Reaction(source, "CLICK_ACCEPT", path, node, TextOf(node), "center=" + center);
                 return true;
@@ -537,7 +653,9 @@ namespace Follower
         private static bool ContainsPartyInviteText(string clean)
         {
             if (string.IsNullOrEmpty(clean)) return false;
-            return clean.IndexOf("sent you a party invite", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            return clean.IndexOf("invited you to join a party", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   clean.IndexOf("invited you to join their party", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   clean.IndexOf("sent you a party invite", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    clean.IndexOf("party invite", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    clean.IndexOf("invited you to party", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    clean.IndexOf("invited you to a party", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -550,28 +668,6 @@ namespace Follower
                    clean.IndexOf("trade request", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    clean.IndexOf("wants to trade", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    clean.IndexOf("trade invite", StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        private static bool LooksLikeAcceptButton(dynamic node)
-        {
-            string clean = NormalizeText(TextOf(node));
-            if (clean.Equals("accept", StringComparison.OrdinalIgnoreCase)) return true;
-
-            // When ExileCore exposes the button container instead of the text leaf, the container
-            // can have no text while its first child contains TextNoTags="accept".
-            dynamic children = GetChildren(node);
-            int count = GetCount(children);
-            int take = Math.Min(count, 4);
-            for (int i = 0; i < take; i++)
-            {
-                dynamic child = null;
-                try { child = children[i]; } catch { }
-                if (child == null || !IsVisible(child)) continue;
-                string childText = NormalizeText(TextOf(child));
-                if (childText.Equals("accept", StringComparison.OrdinalIgnoreCase)) return true;
-            }
-
-            return false;
         }
 
         private static bool TryGetClickableCenter(dynamic node, out Vector2 center)
@@ -597,33 +693,6 @@ namespace Follower
             {
                 return false;
             }
-        }
-
-        private bool FindAndClickSocialAccept(bool acceptParty, bool acceptTrade)
-        {
-            using var __profileScope = _plugin.ProfileScope("AutoParty.FindAndClickSocialAccept.Disabled");
-            // Intentionally disabled for performance. The old implementation recursively scanned
-            // the whole IngameUi/Social/Chat tree and caused heavy CPU load. Current invite toast
-            // is handled through bounded known toast roots in FindAndClickPopupAccept().
-            return false;
-        }
-
-        private static dynamic GetChildPath(dynamic node, int[] path)
-        {
-            if (node == null || path == null) return null;
-            dynamic current = node;
-            for (int i = 0; i < path.Length; i++)
-            {
-                current = GetChild(current, path[i]);
-                if (current == null) return null;
-            }
-            return current;
-        }
-
-        private static string FormatPath(int[] path)
-        {
-            if (path == null || path.Length == 0) return string.Empty;
-            return string.Join("->", path);
         }
 
         private static dynamic GetChild(dynamic node, int index)

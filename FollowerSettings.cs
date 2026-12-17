@@ -17,6 +17,10 @@ public class FollowerSettings : ISettings
     [Submenu(CollapsedByDefault = true)]
     public GeneralSettings General { get; set; } = new GeneralSettings();
 
+    [Menu("Navigation / A*")]
+    [Submenu(CollapsedByDefault = true)]
+    public NavigationSettings Navigation { get; set; } = new NavigationSettings();
+
     [Menu("TP / Trade")]
     [Submenu(CollapsedByDefault = true)]
     public TpTradeSettings TpTrade { get; set; } = new TpTradeSettings();
@@ -35,40 +39,95 @@ public class FollowerSettings : ISettings
     [Submenu(CollapsedByDefault = true)]
     public TransitionSettings Transition { get; set; } = new TransitionSettings();
 
-    [Menu("Debug")]
+    [Menu("Diagnostics")]
     [Submenu(CollapsedByDefault = true)]
     public DebugSettings Debug { get; set; } = new DebugSettings();
 }
 
 [Submenu(CollapsedByDefault = true)]
+public class NavigationSettings
+{
+    [Menu("Classic Follow (disable A*)", "Use the original PoE2 task queue. Overrides Hard Lock.")]
+    public ToggleNode Classic { get; set; } = new(false);
+
+    [Menu("Hard Lock Follow", "Track the leader directly and use A* around obstacles. Otherwise follow the leader's trail.")]
+    public ToggleNode HardLockFollow { get; set; } = new(true);
+
+    [Menu("Hard Lock stop radius")]
+    public RangeNode<int> HardLockRadius { get; set; } = new(110, 50, 350);
+
+    [Menu("Hard Lock catch-up distance", "Minimum gap for sprint recovery. General > Sprint distance also applies. Hard Lock prioritizes movement over loot outside the stop radius plus 25.")]
+    public RangeNode<int> HardLockLeash { get; set; } = new(280, 120, 900);
+
+    [Menu("A* cursor reach", "Maximum distance in world units on a clear route. Shortens at bends and screen edges. R7 used 425.")]
+    public RangeNode<int> CursorReach { get; set; } = new(700, 250, 1000);
+
+    [Menu("Predict leader movement (ms)")]
+    public RangeNode<int> PredictionMs { get; set; } = new(160, 0, 350);
+
+    [Menu("Trail follow distance")]
+    public RangeNode<int> FollowDistance { get; set; } = new(250, 50, 1200);
+
+    [Menu("Trail close distance", "Used with General > Close follow, when Hard Lock is off.")]
+    public RangeNode<int> CloseDistance { get; set; } = new(200, 50, 600);
+
+    [Menu("Refresh moving goal (ms)")]
+    public RangeNode<int> PathRefreshMs { get; set; } = new(450, 100, 2000);
+
+    [Menu("Maximum A* nodes per search")]
+    public RangeNode<int> NodeLimit { get; set; } = new(120000, 10000, 400000);
+
+    [Menu("Replan if stuck (ms)", "Requires General > Anti-stuck watchdog.")]
+    public RangeNode<int> StuckMs { get; set; } = new(1600, 500, 6000);
+
+    [Menu("Sprint start delay (ms)", "Require a sustained gap before holding Dodge / Sprint.")]
+    public RangeNode<int> SprintDelayMs { get; set; } = new(180, 0, 1200);
+
+    [Menu("Maximum sprint hold (ms)", "Release early near the leader, at corners or on interruption.")]
+    public RangeNode<int> SprintHoldMs { get; set; } = new(6500, 2000, 15000);
+
+    [Menu("VM performance mode", "Limit navigation decisions and the work per A* slice. Key releases and chat remain responsive.")]
+    public ToggleNode VmMode { get; set; } = new(true);
+
+    [Menu("VM decision interval (ms)")]
+    public RangeNode<int> DecisionMs { get; set; } = new(33, 16, 100);
+
+    [Menu("Show route and Hard Lock radius")]
+    public ToggleNode ShowRoute { get; set; } = new(false);
+
+    [Menu("Hide route in VM mode")]
+    public ToggleNode HideVmGraphics { get; set; } = new(true);
+}
+
+[Submenu(CollapsedByDefault = true)]
 public class GeneralSettings
 {
-    [Menu("Follow enabled")]
+    [Menu("Follow enabled", "Movement and trade. Party invites can be enabled separately under TP / Trade.")]
     public ToggleNode IsFollowEnabled { get; set; } = new ToggleNode(false);
 
     [Menu("Toggle follower hotkey")]
     public HotkeyNode ToggleFollower { get; set; } = Keys.PageUp;
 
-    [Menu("Panic pause hotkey")]
+    [Menu("Panic pause hotkey", "Stops all actions until the local Toggle follower hotkey is pressed.")]
     public HotkeyNode PanicPauseHotkey { get; set; } = Keys.Pause;
 
 
-    [Menu("Leader name")]
+    [Menu("Leader name", "Enter the character nickname only. Account tags are ignored.")]
     public TextNode LeaderName { get; set; } = new TextNode("");
 
     [Menu("Movement key")]
     public HotkeyNode MovementKey { get; set; } = Keys.T;
 
-    [Menu("Pause when inventory is open")]
+    [Menu("Pause when inventory is open", "Pauses movement, loot and TP. Enabled leader invitations can still be accepted.")]
     public ToggleNode PauseWhenInventoryOpen { get; set; } = new ToggleNode(true);
 
     [Menu("Close follow")]
     public ToggleNode IsCloseFollowEnabled { get; set; } = new ToggleNode(false);
 
-    [Menu("Pathfinding node distance")]
+    [Menu("Classic node distance", "Classic follow and task spacing. For A* use Navigation > A* cursor reach.")]
     public RangeNode<int> PathfindingNodeDistance { get; set; } = new RangeNode<int>(200, 10, 1000);
 
-    [Menu("Bot input frequency (ms) - safety clamped internally to min 90 ms")]
+    [Menu("Bot input frequency (ms)", "Minimum 90 ms. Movement key presses are spaced at least 125 ms apart.")]
     public RangeNode<int> BotInputFrequency { get; set; } = new RangeNode<int>(90, 80, 250);
 
     [Menu("Clear path distance")]
@@ -105,7 +164,7 @@ public class PartyChatLeaderCommandSettings
     [Menu("Enabled")]
     public ToggleNode Enabled { get; set; } = new ToggleNode(true);
 
-    [Menu("Stop command")]
+    [Menu("Stop command", "Pauses movement. Use the whole plugin pause to also block invitations.")]
     public TextNode StopCommand { get; set; } = new TextNode("-p");
 
     [Menu("Start command")]
@@ -129,13 +188,16 @@ public class PartyChatLeaderCommandSettings
     [Menu("Pause PickUp command")]
     public TextNode PausePickUpCommand { get; set; } = new TextNode("-ls");
 
-    [Menu("Command poll interval (ms)")]
+    [Menu("Command poll interval (ms)", "With VM mode off, polls at most every 60 ms while waiting to resume follow.")]
     public RangeNode<int> ChatCheckMs { get; set; } = new RangeNode<int>(150, 50, 5000);
 }
 
 [Submenu(CollapsedByDefault = true)]
 public class TransitionSettings
 {
+    [Menu("Follow leader through area exits", "When party TP is unavailable or disabled, use A* to reach the last known leader position and take a matching exit.")]
+    public ToggleNode FollowAreaExits { get; set; } = new(true);
+
     [Menu("Auto-click boss Arena transition")]
     public ToggleNode AutoClickArenaTransition { get; set; } = new ToggleNode(true);
 
@@ -159,16 +221,19 @@ public class TransitionSettings
 public class TpTradeSettings
 {
 
-    [Menu("Auto accept party invites")]
+    [Menu("Auto accept party invites", "Only the exact character nickname from General > Leader name.")]
     public ToggleNode AutoAcceptParty { get; set; } = new ToggleNode(true);
 
-    [Menu("Auto accept trade invites")]
+    [Menu("Accept party when Follow is off", "Requires Auto accept party invites. Movement stays off. Panic and -pp still block invitations.")]
+    public ToggleNode AcceptPartyWhenStopped { get; set; } = new ToggleNode(true);
+
+    [Menu("Auto accept trade invites", "Opens the trade window for the configured leader. Final acceptance after a dump has a separate setting.")]
     public ToggleNode AutoAcceptTrade { get; set; } = new ToggleNode(false);
 
     [Menu("Auto dump inventory to trade on leader command")]
     public ToggleNode AutoDumpInventoryToTrade { get; set; } = new ToggleNode(true);
 
-    [Menu("Auto accept trade after dump")]
+    [Menu("Auto accept trade after dump", "Checks your own item types and quantities only. Leave off to inspect modifiers and the other offer manually.")]
     public ToggleNode AutoAcceptTradeAfterDump { get; set; } = new ToggleNode(true);
 
     [IgnoreMenu]
@@ -195,13 +260,13 @@ public class TpTradeSettings
     [Menu("Auto-confirm 'Teleport?' dialog (click OK)")]
     public ToggleNode AutoConfirmTeleportDialog { get; set; } = new ToggleNode(true);
 
-    [Menu("TP check interval (ms)")]
+    [Menu("TP check interval (ms)", "Normal checks only. Losing sight of the leader triggers an immediate check and fast retries before walking to an exit.")]
     public RangeNode<int> TpPollMs { get; set; } = new RangeNode<int>(800, 200, 3000);
 
     [Menu("TP click retries")]
     public RangeNode<int> TpMaxRetries { get; set; } = new RangeNode<int>(3, 0, 10);
 
-    [Menu("Stop after hideout TP")]
+    [Menu("Stop after hideout TP", "Disable follow after travelling from your hideout to the leader hideout.")]
     public ToggleNode StopAfterHideoutTeleport { get; set; } = new ToggleNode(true);
 
     [Menu("Teleport from own Hideout to leader Hideout")]
@@ -231,16 +296,25 @@ public class PickUpSettings
     [IgnoreMenu]
     public ToggleNode DisableInTownOrHideout { get; set; } = new ToggleNode(true);
 
-    [Menu("Only start pickup while near leader")]
+    [Menu("Keep free inventory cells", "Applies to new slots. Existing stacks can still be filled.")]
+    public RangeNode<int> ReservedCells { get; set; } = new RangeNode<int>(0, 0, 59);
+
+    [Menu("Priority names", "Comma-separated name fragments, first match wins. Only eligible items are considered.")]
+    public TextNode PriorityNames { get; set; } = new TextNode("");
+
+    [Menu("Prefer higher Ninja Price", "Optional tie-breaker within each priority group. Falls back to nearest when unavailable.")]
+    public ToggleNode PreferPrice { get; set; } = new ToggleNode(false);
+
+    [Menu("Only pick up while near leader")]
     public ToggleNode RequireLeaderNearbyToStart { get; set; } = new ToggleNode(true);
 
-    [Menu("Max distance from leader to start pickup")]
+    [Menu("Max distance from leader during pickup")]
     public RangeNode<int> MaxDistanceFromLeaderToStart { get; set; } = new RangeNode<int>(650, 100, 3000);
 
     [Menu("Item scan range")]
     public RangeNode<int> ItemPickupRange { get; set; } = new RangeNode<int>(700, 50, 2500);
 
-    [Menu("Click distance")]
+    [Menu("Click distance", "Approach the item before clicking its label. This distance also applies to visible labels.")]
     public RangeNode<int> ItemClickDistance { get; set; } = new RangeNode<int>(80, 10, 500);
 
     [IgnoreMenu]
@@ -719,17 +793,11 @@ public class DebugSettings
     [Menu("AutoParty debug directory")]
     public TextNode AutoPartyDebugDirectory { get; set; } = new TextNode(Path.Combine(Path.GetTempPath(), "FollowerDebug"));
 
-    [Menu("AutoParty hover/window context dump to txt")]
+    [Menu("Save invitation details to file", "Use the capture hotkey during an invitation. Output can include player names.")]
     public ToggleNode DebugAutoPartyHoverContextToTxt { get; set; } = new ToggleNode(false);
 
-    [Menu("AutoParty hover/window context dump hotkey")]
+    [Menu("Invitation capture hotkey")]
     public HotkeyNode AutoPartyHoverContextDumpHotkey { get; set; } = Keys.F10;
-
-    [Menu("AutoParty hover context max depth")]
-    public RangeNode<int> AutoPartyHoverContextMaxDepth { get; set; } = new RangeNode<int>(8, 3, 20);
-
-    [Menu("AutoParty hover context child limit")]
-    public RangeNode<int> AutoPartyHoverContextChildLimit { get; set; } = new RangeNode<int>(300, 20, 1000);
 
     [Menu("AutoParty debug max nodes per tick")]
     public RangeNode<int> AutoPartyDebugMaxNodesPerTick { get; set; } = new RangeNode<int>(2000, 100, 20000);
@@ -737,7 +805,7 @@ public class DebugSettings
     [Menu("AutoParty reaction context child limit")]
     public RangeNode<int> AutoPartyReactionContextChildLimit { get; set; } = new RangeNode<int>(80, 10, 300);
 
-    [Menu("Show runtime overlay")]
+    [Menu("Show runtime overlay", "Shows pause reason, navigation timing, last recovery, sprint, TP and pickup result.")]
     public ToggleNode ShowRuntimeOverlay { get; set; } = new ToggleNode(false);
 
     [Menu("Draw path and transitions")]
