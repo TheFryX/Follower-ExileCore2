@@ -111,6 +111,34 @@ namespace Follower
         private static extern short GetAsyncKeyState(int key);
         internal static bool LeftAlreadyDown() => (GetAsyncKeyState(1) & 0x8000) != 0;
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MouseInput
+        {
+            public int X, Y;
+            public uint Data, Flags, Time;
+            public UIntPtr ExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeMouseInput
+        {
+            public uint Type;
+            public MouseInput Mouse;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint count, ref NativeMouseInput input, int size);
+
+        internal static bool TrySendLeftButton(bool down, out int error)
+        {
+            var input = new NativeMouseInput { Mouse = new MouseInput {
+                Flags = (uint)(down ? MouseeventfLeftdown : MouseeventfLeftup)
+            } };
+            bool sent = SendInput(1, ref input, Marshal.SizeOf<NativeMouseInput>()) == 1;
+            error = sent ? 0 : Marshal.GetLastWin32Error();
+            return sent;
+        }
+
         public static void LeftMouseDown()
         {
             mouse_event(MouseeventfLeftdown, 0, 0, 0, 0);

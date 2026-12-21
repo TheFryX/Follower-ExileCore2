@@ -10,12 +10,17 @@ public partial class Follower
     private Element _reviveLabel, _reviveText;
     private bool _revivePressed;
     private long _nextReviveScan, _reviveStarted, _nextReviveValidation;
-    private int _reviveScanIndex, _reviveUiIndex;
+    private int _reviveScanIndex, _reviveUiIndex, _lockedGroundIndex;
     private Element _reviveContainer;
     private string _reviveStatus = "Waiting for follow";
-    private long _reviveAimSince, _reviveMissingSince;
+    private long _reviveMissingSince;
     private uint _reviveEntityId;
-    private int _reviveAimIndex;
+    private long _nextReviveButtonCheck;
+    private long _reviveMissSince, _reviveAimAt;
+    private bool _reviveRetried;
+    private long _reviveDownAt;
+    private int _reviveDownCount, _reviveUpCount;
+    private string _lastReviveInput = "No button event yet";
 
     private static string ReviveCaptionText(Element element)
     {
@@ -34,18 +39,26 @@ public partial class Follower
         !IsInventoryOpen() && GameController.IngameState.IngameUi.TradeWindow?.IsVisible != true;
 
     // The hourglass can be a container with no text. Aim at its visible caption.
-    private static Element FindReviveCaption(Element element, int depth, ref int budget)
+    private static Element FindReviveCaption(Element element, int depth, ref int budget, bool includeProgress = false)
     {
         if (--budget < 0 || element == null || !element.IsVisible) return null;
         var text = ReviveCaptionText(element);
         if (string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase))
             return element;
+        if (includeProgress)
+        {
+            var texture = element.TextureName;
+            if (string.Equals(text.TrimEnd('.', '…'), "Reviving", StringComparison.OrdinalIgnoreCase) ||
+                texture?.Contains("hourglass", StringComparison.OrdinalIgnoreCase) == true ||
+                texture?.Contains("revive", StringComparison.OrdinalIgnoreCase) == true)
+                return element;
+        }
         if (depth == 0) return null;
         int count = (int)Math.Min(element.ChildCount, 8);
         for (int i = 0; i < count && budget > 0; ++i)
         {
-            var caption = FindReviveCaption(element.GetChildAtIndex(i), depth - 1, ref budget);
+            var caption = FindReviveCaption(element.GetChildAtIndex(i), depth - 1, ref budget, includeProgress);
             if (caption != null) return caption;
         }
         return null;
@@ -55,21 +68,26 @@ public partial class Follower
     {
         long now = Environment.TickCount64;
         if (now < _nextReviveScan) return false;
-        _nextReviveScan = now + 250;
         if (!CanRevive() || Mouse.LeftAlreadyDown())
         {
             _reviveStatus = "Waiting for free input";
             return false;
         }
+        _nextReviveScan = now + 250;
         var ui = GameController.IngameState.IngameUi;
         var labels = ui.ItemsOnGroundLabelsVisible;
         int count = labels?.Count ?? 0;
         for (int i = 0; i < Math.Min(count, 24); i++)
         {
             _reviveScanIndex %= count;
-            var ground = labels[_reviveScanIndex++];
+            int index = _reviveScanIndex++;
+            var ground = labels[index];
             if (ground?.Label == null || ground.ItemOnGround?.Type == EntityType.WorldItem) continue;
-            if (BeginRevive(ground.Label, null, ground.ItemOnGround?.Id ?? 0, now)) return true;
+            if (BeginRevive(ground.Label, null, ground.ItemOnGround?.Id ?? 0, now))
+            {
+                _lockedGroundIndex = index;
+                return true;
+            }
         }
 
         // The captured hover belongs to ItemsOnGroundLabelElement/0/0/<entry>.
@@ -96,11 +114,12 @@ public partial class Follower
         _reviveLabel = entry;
         _reviveContainer = container;
         _reviveText = caption;
-        _reviveStarted = _reviveAimSince = now;
+        _reviveStarted = now;
         _reviveEntityId = container == null ? entityId : entry.Entity?.Id ?? 0;
         _reviveMissingSince = 0;
-        _reviveAimIndex = 0;
-        _nextReviveValidation = now + 200;
+        _reviveMissSince = _reviveAimAt = 0;
+        _reviveRetried = false;
+        _nextReviveValidation = now + 32;
         ResetMovement();
         ResetPendingPortalClick();
         ResetPendingArenaTransitionClick();
@@ -117,11 +136,19 @@ public partial class Follower
         {
             var visible = ui.ItemsOnGroundLabelsVisible;
             if (visible == null) return null;
-            foreach (var row in visible)
+            bool MatchesRow(int index)
             {
-                if (row?.Label == null) continue;
-                if (_reviveEntityId != 0 ? row.ItemOnGround?.Id == _reviveEntityId :
-                    row.Label.Address == _reviveLabel.Address) return row.Label;
+                var row = visible[index];
+                return row?.Label != null && (_reviveEntityId != 0 ? row.ItemOnGround?.Id == _reviveEntityId :
+                    row.Label.Address == _reviveLabel.Address);
+            }
+            if (_lockedGroundIndex < visible.Count && MatchesRow(_lockedGroundIndex))
+                return visible[_lockedGroundIndex].Label;
+            for (int i = 0; i < visible.Count; i++)
+            {
+                if (!MatchesRow(i)) continue;
+                _lockedGroundIndex = i;
+                return visible[i].Label;
             }
             return null;
         }
@@ -142,7 +169,8 @@ public partial class Follower
     {
         if (_reviveMissingSince == 0) _reviveMissingSince = now;
         _reviveStatus = "Waiting for selected revive prompt";
-        return now - _reviveMissingSince < 650;
+        // A short confirmation avoids releasing LMB on a single missing animation frame.
+        return now - _reviveMissingSince < (_revivePressed ? 96 : 650);
     }
 
     private bool ContinueRevive()
@@ -151,78 +179,126 @@ public partial class Follower
         if (now - _reviveStarted > 15000) return false;
         if (now >= _nextReviveValidation)
         {
-            _nextReviveValidation = now + 200;
+            _nextReviveValidation = now + 32;
             var entry = FindLockedReviveEntry();
             if (entry?.IsVisible != true) return AwaitLockedRevive(now);
             _reviveLabel = entry;
             int budget = 32;
-            var caption = FindReviveCaption(entry, 4, ref budget);
-            // While channeling, the progress indicator may replace the caption.
-            if (caption == null && (!_revivePressed || entry.ChildCount == 0)) return AwaitLockedRevive(now);
-            if (caption != null) _reviveText = caption;
+            // The UI can keep an empty or decorated container after the ally is up.
+            var caption = FindReviveCaption(entry, 4, ref budget, includeProgress: _revivePressed);
+            if (caption == null) return AwaitLockedRevive(now);
+            _reviveText = caption;
             _reviveMissingSince = 0;
         }
         if (_reviveMissingSince != 0) return AwaitLockedRevive(now);
-        if (_revivePressed) return true;
+        if (_revivePressed)
+        {
+            if (now < _nextReviveButtonCheck) return true;
+            _nextReviveButtonCheck = now + 80;
+            if (Mouse.LeftAlreadyDown())
+            {
+                _reviveMissSince = 0;
+                _reviveStatus = "Holding LMB";
+                return true;
+            }
+            // Only a sustained button-up can re-arm this target. Hover changes during a hold are normal.
+            if (_reviveMissSince == 0) _reviveMissSince = now;
+            _reviveStatus = "Windows reports LMB up";
+            if (now - _reviveMissSince < 240 || _reviveRetried || !IsRevivePrompt(ReviveCaptionText(_reviveText))) return true;
+            _revivePressed = false; // Windows already reports UP. Do not send an extra release.
+            _reviveRetried = true;
+            _reviveStatus = "Re-aiming at same ally";
+            _reviveAimAt = _reviveMissSince = 0;
+            _nextReviveValidation = 0;
+            return true;
+        }
         if (!_reviveText.IsVisible) return AwaitLockedRevive(now);
         var window = GameController.Window.GetWindowRectangle();
         var rect = _reviveText.GetClientRect();
         var local = rect.Center;
-        // Overlapping labels may cover the center. Try other points on this same caption.
-        local.X += ((_reviveAimIndex % 3) switch { 1 => -.32f, 2 => .32f, _ => 0f }) * rect.Width;
         var point = local + window.Location;
-        if (local.X <= 0 || local.Y <= 0 || local.X >= window.Width || local.Y >= window.Height ||
+        if (rect.Width <= 0 || rect.Height <= 0 || local.X <= 0 || local.Y <= 0 || local.X >= window.Width || local.Y >= window.Height ||
             !Mouse.IsPointReasonable(point)) return AwaitLockedRevive(now);
-        if (Vector2.DistanceSquared(point, Mouse.GetCursorPositionVector()) > 4 &&
-            !Mouse.SetCursorPos((int)point.X, (int)point.Y)) return false;
-        _reviveStatus = "Prompt found, checking hover";
-        if (Mouse.LeftAlreadyDown()) return false;
-        if (now - _reviveAimSince < 45) return true;
+        var text = ReviveCaptionText(_reviveText);
+        bool approach = string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase);
+        if (!approach && !string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase)) return AwaitLockedRevive(now);
+        if (Mouse.LeftAlreadyDown()) return true;
+        ReleaseMovementKeyNow();
+        // Let the client process the cursor move before pressing. Re-read geometry on the next frame.
+        if (_reviveAimAt == 0 || !CursorInsideReviveCaption())
+        {
+            if (!Mouse.SetCursorPos((int)MathF.Round(point.X), (int)MathF.Round(point.Y))) return AwaitLockedRevive(now);
+            _reviveAimAt = now;
+            return true;
+        }
+        if (now - _reviveAimAt < 40) return true;
+        if (!CursorOnReviveTarget())
+        {
+            _reviveStatus = "Selected revive prompt is covered";
+            return true;
+        }
+        if (!Mouse.TrySendLeftButton(true, out int error))
+        {
+            _lastReviveInput = $"DOWN rejected (Win32 {error})";
+            _reviveAimAt = now + 200;
+            return true;
+        }
+        _reviveDownCount++;
+        _lastReviveInput = "DOWN accepted";
+        _reviveDownAt = now;
+        _nextReviveButtonCheck = now + 100;
+        _revivePressed = true;
+        _reviveStatus = approach ? "LMB down on Approach to revive" : "LMB down on Revive";
+        SetRuntimeStatus("Revive", _reviveStatus);
+        return true;
+    }
+
+    private static bool IsRevivePrompt(string text) =>
+        string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase);
+
+    private bool CursorInsideReviveCaption()
+    {
+        var rect = _reviveText.GetClientRect();
+        var delta = Vector2.Abs(Mouse.GetCursorPositionVector() - GameController.Window.GetWindowRectangle().Location - rect.Center);
+        return rect.Width > 0 && rect.Height > 0 && delta.X <= rect.Width * .45f && delta.Y <= rect.Height * .45f;
+    }
+
+    private bool CursorOnReviveTarget()
+    {
+        if (!CursorInsideReviveCaption()) return false;
         var hover = GameController.IngameState.UIHover;
-        bool matched = false;
+        bool differentPrompt = false;
         for (int i = 0; i < 6 && hover != null; i++, hover = hover.Parent)
         {
-            if (hover.Address != _reviveLabel.Address && hover.Address != _reviveText.Address)
-            {
-                // The client can report the clickable parent of a decorative caption.
-                if (i != 0 || _reviveLabel.Parent?.Address != hover.Address ||
-                    hover.ChildCount != 1 || hover.Address == _reviveContainer?.Address) continue;
-            }
-            matched = true;
-            break;
+            if (hover.Address == _reviveLabel.Address || hover.Address == _reviveText.Address) return true;
+            // Another revive caption under the pointer is positive evidence of an overlap.
+            if (IsRevivePrompt(ReviveCaptionText(hover))) differentPrompt = true;
+            if (hover.Address == _reviveContainer?.Address) break;
         }
-        if (!matched)
+        // Some client builds expose only a generic ground-label container on hover.
+        return !differentPrompt;
+    }
+
+    private void ReleaseReviveButton()
+    {
+        if (_revivePressed)
         {
-            if (now - _reviveAimSince > 350)
-            {
-                _reviveAimIndex++;
-                _reviveAimSince = now;
-            }
-            return true;
+            bool sent = Mouse.TrySendLeftButton(false, out int error);
+            if (!sent) Mouse.LeftMouseUp();
+            _reviveUpCount++;
+            _lastReviveInput = $"UP after {Environment.TickCount64 - _reviveDownAt} ms" +
+                (sent ? "" : $" (fallback, Win32 {error})");
         }
-        var text = ReviveCaptionText(_reviveText);
-        if (string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase))
-        {
-            QueueMovementKeyTap();
-            _reviveStatus = "Approaching ally";
-            SetRuntimeStatus("Revive", _reviveStatus);
-            return true;
-        }
-        if (!string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase)) return AwaitLockedRevive(now);
-        ReleaseMovementKeyNow();
-        _reviveStarted = now;
-        _revivePressed = true;
-        Mouse.LeftMouseDown();
-        SetRuntimeStatus("Revive", "Holding left mouse on ally");
-        _reviveStatus = "Holding left mouse";
-        return true;
+        _revivePressed = false;
+        _nextReviveButtonCheck = 0;
     }
 
     private void EndRevive()
     {
         if (_reviveLabel != null) ReleaseMovementKeyNow();
-        if (_revivePressed) Mouse.LeftMouseUp();
-        _revivePressed = false;
+        if (_revivePressed) _nextReviveScan = _nextDecision = 0;
+        ReleaseReviveButton();
         _reviveLabel = _reviveText = _reviveContainer = null;
     }
 }
