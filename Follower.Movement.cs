@@ -67,6 +67,7 @@ public partial class Follower
         _nextDecision = _lastDecision = 0;
         if (area)
         {
+            EndRevive();
             _tradeInventoryDump?.Cancel();
             _partyTeleport?.ResetPending();
             ForgetLeaderExit();

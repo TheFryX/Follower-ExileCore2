@@ -810,6 +810,7 @@ private Random random = new Random();
     private bool _suspended;
     private void SuspendActions(string reason, bool loading = false)
     {
+        EndRevive();
         _autoParty?.CancelHover();
         SetRuntimeStatus("Waiting", reason);
         if (_suspended) return;
@@ -833,6 +834,7 @@ private Random random = new Random();
 
     private void StopActions(string reason)
     {
+        EndRevive();
         _autoParty?.CancelHover();
         _tradeInventoryDump?.Cancel();
         _partyTeleport?.ResetPending();
@@ -921,6 +923,11 @@ private Random random = new Random();
             }
 
             // Do not move the cursor or begin another action until the popup press is released.
+            if (_reviveLabel != null)
+            {
+                if (CanRevive() && ContinueRevive()) return;
+                EndRevive();
+            }
             if (_autoParty?.HoldingButton == true || _partyTeleport?.HoldingButton == true) return;
             var __tradeDumpProfileStart = _spikeProfiler?.Begin("Option.TradeInventoryDump") ?? 0L;
             try
@@ -994,6 +1001,7 @@ private Random random = new Random();
             }
             finally { _spikeProfiler?.End("Option.PauseWhenInventoryOpen", __inventoryProfileStart); }
 
+            if (Settings.General.ReviveAllies.Value && TryStartRevive()) return;
             if (!DecisionDue()) return;
             var nav = Settings.Navigation;
             var __leaderLookupProfileStart = ProfileBegin("Follower.Target.GetFollowingTarget");
@@ -1487,6 +1495,11 @@ private Random random = new Random();
             if (Settings.Debug.DrawPathAndTransitions.Value && !(Settings.Navigation.VmMode.Value && Settings.Navigation.HideVmGraphics.Value))
                 DrawPath();
             return;
+        }
+        catch
+        {
+            EndRevive();
+            throw;
         }
         finally
         {

@@ -124,6 +124,9 @@ public class GeneralSettings
     [Menu("Close follow")]
     public ToggleNode IsCloseFollowEnabled { get; set; } = new ToggleNode(false);
 
+    [Menu("Revive allies", "Hold left mouse on a visible Revive label while following.")]
+    public ToggleNode ReviveAllies { get; set; } = new ToggleNode(false);
+
     [Menu("Classic node distance", "Classic follow and task spacing. For A* use Navigation > A* cursor reach.")]
     public RangeNode<int> PathfindingNodeDistance { get; set; } = new RangeNode<int>(200, 10, 1000);
 
