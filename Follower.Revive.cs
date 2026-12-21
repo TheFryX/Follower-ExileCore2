@@ -20,6 +20,10 @@ public partial class Follower
     private long _reviveMissSince, _reviveAimAt;
     private bool _reviveRetried;
     private long _reviveDownAt;
+    private Entity _reviveAlly;
+    private Vector3 _reviveDownPosition;
+    private bool _reviveProgressSeen, _reviveProgressVisible;
+    private string _reviveReleaseReason;
     private Vector3 _reviveDestination, _reviveProgressPos;
     private long _reviveProgressAt, _nextReviveStep, _reviveReadyAt, _outOfRangeSince;
     private bool _closeApproach, _directHoldTried;
@@ -47,27 +51,40 @@ public partial class Follower
         !IsInventoryOpen() && GameController.IngameState.IngameUi.TradeWindow?.IsVisible != true;
 
     // The hourglass can be a container with no text. Aim at its visible caption.
-    private static Element FindReviveCaption(Element element, int depth, ref int budget, bool includeProgress = false)
+    private static Element FindReviveCaption(Element element, int depth, ref int budget)
     {
         if (--budget < 0 || element == null || !element.IsVisible) return null;
         var text = ReviveCaptionText(element);
         if (string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase))
             return element;
-        if (includeProgress)
-        {
-            var texture = element.TextureName;
-            if (string.Equals(text.TrimEnd('.', '…'), "Reviving", StringComparison.OrdinalIgnoreCase) ||
-                texture?.Contains("hourglass", StringComparison.OrdinalIgnoreCase) == true ||
-                texture?.Contains("revive", StringComparison.OrdinalIgnoreCase) == true)
-                return element;
-        }
         if (depth == 0) return null;
         int count = (int)Math.Min(element.ChildCount, 8);
         for (int i = 0; i < count && budget > 0; ++i)
         {
-            var caption = FindReviveCaption(element.GetChildAtIndex(i), depth - 1, ref budget, includeProgress);
+            var caption = FindReviveCaption(element.GetChildAtIndex(i), depth - 1, ref budget);
             if (caption != null) return caption;
+        }
+        return null;
+    }
+
+    // During a hold the old caption can coexist with the progress indicator.
+    // Search only the locked row, including siblings of the original caption.
+    private static Element FindReviveProgress(Element element, int depth, ref int budget)
+    {
+        if (--budget < 0 || element == null || !element.IsVisible) return null;
+        var text = ReviveCaptionText(element);
+        var texture = element.TextureName;
+        if (string.Equals(text.TrimEnd('.', '…'), "Reviving", StringComparison.OrdinalIgnoreCase) ||
+            texture?.Contains("hourglass", StringComparison.OrdinalIgnoreCase) == true ||
+            (!IsRevivePrompt(text) && texture?.Contains("revive", StringComparison.OrdinalIgnoreCase) == true))
+            return element;
+        if (depth == 0) return null;
+        int count = (int)Math.Min(element.ChildCount, 12);
+        for (int i = 0; i < count && budget > 0; ++i)
+        {
+            var indicator = FindReviveProgress(element.GetChildAtIndex(i), depth - 1, ref budget);
+            if (indicator != null) return indicator;
         }
         return null;
     }
@@ -201,6 +218,9 @@ public partial class Follower
         _reviveText = caption;
         _reviveStarted = now;
         _reviveEntityId = entity?.Id ?? 0;
+        // Only a player actually observed dead can later confirm completion.
+        _reviveAlly = _reviveEntityId != 0 && entity.IsValid && entity.Type == EntityType.Player &&
+            entity.Id != GameController.Player.Id && !entity.IsAlive ? entity : null;
         _reviveDestination = string.Equals(ReviveCaptionText(caption), ApproachCaption, StringComparison.OrdinalIgnoreCase)
             ? ReviveDestination(entity) : Vector3.Zero;
         _reviveProgressPos = GameController.Player.Pos;
@@ -229,8 +249,7 @@ public partial class Follower
             bool MatchesRow(int index)
             {
                 var row = visible[index];
-                return row?.Label != null && (_reviveEntityId != 0 ? row.ItemOnGround?.Id == _reviveEntityId :
-                    row.Label.Address == _reviveLabel.Address);
+                return row?.Label != null && MatchesReviveEntry(row.Label, row.ItemOnGround);
             }
             if (_lockedGroundIndex >= 0 && _lockedGroundIndex < visible.Count && MatchesRow(_lockedGroundIndex))
                 return visible[_lockedGroundIndex].Label;
@@ -243,8 +262,7 @@ public partial class Follower
             return null;
         }
         var index = _reviveLabel.IndexInParent ?? -1;
-        bool Matches(Element entry) => entry != null && (_reviveEntityId != 0
-            ? entry.Entity?.Id == _reviveEntityId : entry.Address == _reviveLabel.Address);
+        bool Matches(Element entry) => entry != null && MatchesReviveEntry(entry, entry.Entity);
         if (index >= 0 && index < _reviveContainer.ChildCount)
         {
             var entry = _reviveContainer.GetChildAtIndex(index);
@@ -255,12 +273,32 @@ public partial class Follower
         return null;
     }
 
-    private bool AwaitLockedRevive(long now)
+    private bool MatchesReviveEntry(Element entry, Entity entity)
+    {
+        // The hourglass can retain the original UI row but lose the player binding.
+        uint id = entity?.Id ?? 0;
+        if (_reviveEntityId != 0 && id != 0) return id == _reviveEntityId;
+        return entry.Address == _reviveLabel.Address;
+    }
+
+    private bool AwaitLockedRevive(long now, bool rowVisible = false)
     {
         if (_reviveMissingSince == 0) _reviveMissingSince = now;
         _reviveStatus = "Waiting for selected revive prompt";
-        // A short confirmation avoids releasing LMB on a single missing animation frame.
-        if (now - _reviveMissingSince < (_revivePressed ? 96 : 160)) return true;
+        if (_revivePressed)
+        {
+            _outOfRangeSince = 0;
+            // The caption can disappear completely while the client channels.
+            // Keep the hold bounded if a stale player or an empty row remains.
+            if (_reviveAlly != null && now - _reviveMissingSince < 6000) return true;
+            if (rowVisible && !_reviveProgressSeen && now - _reviveDownAt < 4500) return true;
+            // Some HUD builds replace the whole prompt at the start of the hold.
+            if (!_reviveProgressSeen && _reviveMissingSince - _reviveDownAt < 900 &&
+                now - _reviveMissingSince < 650) return true;
+            if (now - _reviveMissingSince < 320) return true;
+            _reviveReleaseReason = rowVisible ? "indicator gone" : "prompt gone";
+        }
+        else if (now - _reviveMissingSince < 160) return true;
         _nextReviveScan = _nextDecision = 0;
         return false;
     }
@@ -307,32 +345,54 @@ public partial class Follower
     private bool ContinueRevive()
     {
         long now = Environment.TickCount64;
-        if (_revivePressed && now - _reviveDownAt >= 15000) return SkipRevive(now, false);
+        if (_revivePressed && now - _reviveDownAt >= 15000)
+        {
+            _reviveReleaseReason = "hold timeout";
+            return SkipRevive(now, false);
+        }
         if (now >= _nextReviveValidation)
         {
             _nextReviveValidation = now + 32;
+            if (_revivePressed && _reviveAlly != null)
+            {
+                if (!_reviveAlly.IsValid || _reviveAlly.Id != _reviveEntityId) _reviveAlly = null;
+                else if (_reviveAlly.IsAlive)
+                {
+                    _reviveReleaseReason = "ally alive";
+                    return SkipRevive(now, false);
+                }
+            }
             var entry = FindLockedReviveEntry();
             if (entry?.IsVisible != true) return AwaitLockedRevive(now);
             _reviveLabel = entry;
-            int budget = 32;
-            // The UI can keep an empty or decorated container after the ally is up.
-            var caption = FindReviveCaption(entry, 4, ref budget, includeProgress: _revivePressed);
-            if (caption == null) return AwaitLockedRevive(now);
+            int budget = 48;
+            var progress = _revivePressed ? FindReviveProgress(entry, 5, ref budget) : null;
+            _reviveProgressVisible = progress != null;
+            if (progress != null)
+            {
+                _reviveProgressSeen = true;
+                _outOfRangeSince = 0;
+            }
+            budget = 32;
+            var caption = progress ?? FindReviveCaption(entry, 4, ref budget);
+            if (caption == null) return AwaitLockedRevive(now, true);
             _reviveText = caption;
             _reviveMissingSince = 0;
         }
-        if (_reviveMissingSince != 0) return AwaitLockedRevive(now);
+        if (_reviveMissingSince != 0) return true; // Re-evaluate only on a fresh UI sample.
         if (_revivePressed)
         {
             if (now < _nextReviveButtonCheck) return true;
             _nextReviveButtonCheck = now + 80;
             // Knockback can put a previously valid hold out of range. Ignore
             // brief caption flicker, then release before resuming movement.
-            if (string.Equals(ReviveCaptionText(_reviveText), ApproachCaption, StringComparison.OrdinalIgnoreCase))
+            if (!_reviveProgressVisible && string.Equals(ReviveCaptionText(_reviveText), ApproachCaption, StringComparison.OrdinalIgnoreCase) &&
+                (_closeApproach || FollowNavigation.Distance(GameController.Player.Pos, _reviveDownPosition) > 85))
             {
                 if (_outOfRangeSince == 0) _outOfRangeSince = now;
                 if (now - _outOfRangeSince >= (_closeApproach ? 950 : 320))
                 {
+                    _reviveReleaseReason = "out of range";
                     ReleaseReviveButton();
                     _closeApproach = false;
                     _directHoldTried = true;
@@ -411,6 +471,9 @@ public partial class Follower
         _reviveDownCount++;
         _lastReviveInput = "DOWN accepted";
         _reviveDownAt = now;
+        _reviveDownPosition = GameController.Player.Pos;
+        _reviveProgressSeen = _reviveProgressVisible = false;
+        _reviveReleaseReason = "cancelled";
         _nextReviveButtonCheck = now + 100;
         _revivePressed = true;
         _reviveReadyAt = 0;
@@ -454,7 +517,7 @@ public partial class Follower
             bool sent = Mouse.TrySendLeftButton(false, out int error);
             if (!sent) Mouse.LeftMouseUp();
             _reviveUpCount++;
-            _lastReviveInput = $"UP after {Environment.TickCount64 - _reviveDownAt} ms" +
+            _lastReviveInput = $"UP after {Environment.TickCount64 - _reviveDownAt} ms ({_reviveReleaseReason})" +
                 (sent ? "" : $" (fallback, Win32 {error})");
         }
         _revivePressed = false;
@@ -467,5 +530,6 @@ public partial class Follower
         if (_revivePressed) _nextReviveScan = _nextDecision = 0;
         ReleaseReviveButton();
         _reviveLabel = _reviveText = _reviveContainer = null;
+        _reviveAlly = null;
     }
 }

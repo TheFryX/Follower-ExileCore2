@@ -5,7 +5,7 @@ using System.Numerics;
 
 namespace Follower;
 
-// The grid belongs to ExileCore. No second map copy and no game reads off-thread.
+// Terrain arrays belong to ExileCore. Never write into either grid.
 internal readonly record struct GridPoint(int X, int Y)
 {
     internal const float Scale = 250f / 23f;
@@ -26,7 +26,7 @@ internal sealed class GridPathfinder
     private readonly Dictionary<GridPoint, (GridPoint From, int Cost)> _nodes = new();
     private readonly HashSet<GridPoint> _closed = new();
     private readonly List<GridPoint> _path = new();
-    private int[][] _terrain;
+    private int[][] _terrain, _raw;
     private float[][] _heights;
     private int _limit, _weight;
     private GridPoint _start, _lead;
@@ -42,11 +42,12 @@ internal sealed class GridPathfinder
     public IReadOnlyList<GridPoint> Path => _path;
     public int NextIndex => _index;
 
-    public void Load(int[][] terrain, float[][] heights)
+    public void Load(int[][] terrain, float[][] heights, int[][] raw = null)
     {
         Reset();
         _blocked = null;
         _terrain = terrain;
+        _raw = ReferenceEquals(raw, terrain) ? null : raw;
         _heights = heights;
     }
 
@@ -70,8 +71,44 @@ internal sealed class GridPathfinder
     }
     public bool Walkable(GridPoint p) =>
         (!_blocked.HasValue || _blocked.Value.Distance(p) > 1) &&
-        _terrain != null && (uint)p.Y < (uint)_terrain.Length &&
-        _terrain[p.Y] is { } row && (uint)p.X < (uint)row.Length && row[p.X] is >= 1 and <= 5;
+        TerrainAllows(_terrain, p);
+
+    private static bool TerrainAllows(int[][] cells, GridPoint p) =>
+        cells != null && (uint)p.Y < (uint)cells.Length &&
+        cells[p.Y] is { } row && (uint)p.X < (uint)row.Length && row[p.X] is >= 1 and <= 5;
+
+    // Called only for a clear, short segment near the stop radius. A temporary
+    // avoidance cell is not a door. A uniformly narrow corridor isn't one either.
+    public bool PassageAhead(GridPoint a, GridPoint b)
+    {
+        int dx = b.X - a.X, dy = b.Y - a.Y;
+        int length = Math.Max(Math.Abs(dx), Math.Abs(dy));
+        if (length < 2 || length > 64) return false;
+        int nx = Math.Abs(dy) * 2 >= Math.Abs(dx) ? -Math.Sign(dy) : 0;
+        int ny = Math.Abs(dx) * 2 >= Math.Abs(dy) ? Math.Sign(dx) : 0;
+        bool Pinched(GridPoint p)
+        {
+            bool left = false, right = false;
+            for (int j = 1; j <= 3; j++)
+            {
+                left |= !TerrainAllows(_terrain, new(p.X + nx*j, p.Y + ny*j));
+                right |= !TerrainAllows(_terrain, new(p.X - nx*j, p.Y - ny*j));
+                if (left && right) return true;
+            }
+            return false;
+        }
+        bool narrow = false;
+        for (int i = 0; i <= length; i++)
+        {
+            var p = new GridPoint(a.X + (int)MathF.Round((float)dx*i/length),
+                                  a.Y + (int)MathF.Round((float)dy*i/length));
+            if (!TerrainAllows(_terrain, p)) continue;
+            if (_raw != null && i < length && !TerrainAllows(_raw, p)) return true;
+            if (Pinched(p)) narrow = true;
+            else if (narrow) return true;
+        }
+        return false;
+    }
 
     public Vector3 World(GridPoint p, float fallbackZ)
     {

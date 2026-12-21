@@ -217,13 +217,16 @@ internal sealed class FollowNavigation
         if (hasGrid && !Grid.Snap(start, 12, out start))
             return new MovePlan(player, "Waiting for walkable start", Wait: true, RefreshTerrain: true);
         bool visible = !hasGrid || Grid.Clear(start, end);
+        bool crossing = hard && !approach && visible && hasGrid && gap > 24 &&
+            gap <= radius + 180 && Grid.PassageAhead(start, end);
         // A ray can clear a doorway before the character has actually passed the jamb.
         // Keep following through the turn instead of braking at the first clear cell.
         if (hard && !approach && !visible && hasGrid) _roundCornerUntil = now + 650;
-        if (gap <= 95 && visible) _roundCornerUntil = 0;
+        if (crossing) _roundCornerUntil = now + 250;
+        else if (gap <= 95 && visible) _roundCornerUntil = 0;
         if (hard && !approach && RoundingCorner(now))
         {
-            radius = Math.Min(radius, 95);
+            radius = Math.Min(radius, crossing ? 24 : 95);
             buffer = 0;
             _brakeUntil = 0;
         }
@@ -257,7 +260,7 @@ internal sealed class FollowNavigation
             var trail = TrailTarget(player, leader);
             if (!visible || !hasGrid) target = trail;
         }
-        else if (!approach && speed >= 35 && visible && gap > radius + buffer)
+        else if (!approach && !crossing && speed >= 35 && visible && gap > radius + buffer)
         {
             var aim = leader + _velocity / speed * Math.Clamp(speed * s.PredictionMs.Value / 1000f - 45, 0, 120);
             if (!hasGrid || (Grid.Clear(start, GridPoint.From(aim)) && Grid.Clear(end, GridPoint.From(aim))))
@@ -419,7 +422,8 @@ internal sealed class FollowNavigation
                         }
                     }
                 }
-                return new MovePlan(player, loop ? "Replanning · loop" : "Replanning · stuck", Recovery: true);
+                return new MovePlan(player, loop ? "Replanning · loop" : "Replanning · stuck",
+                    Recovery: true, RefreshTerrain: hasGrid);
             }
         }
         float leash = hard ? Math.Max(s.HardLockLeash.Value, radius + 50) : 0;
@@ -462,7 +466,7 @@ internal sealed class FollowNavigation
             _lastHeading = heading;
         }
         sprint &= now >= _turnUntil && Distance(player, target) >= (routed ? 310 : 150);
-        string status = partial ? "A* first leg" : routed ? "A* route" : !hasGrid ? "Terrain unavailable · direct" :
+        string status = crossing ? "A* passage" : partial ? "A* first leg" : routed ? "A* route" : !hasGrid ? "Terrain unavailable · direct" :
             hard ? "Hard lock" : "Follow trail";
         return new MovePlan(target, status, Move: true, Sprint: sprint);
     }

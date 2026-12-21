@@ -167,10 +167,23 @@ public partial class Follower
                 _nav.Grid.Load(null, null);
                 _gridArea = area;
             }
-            var cells = data.RawPathfindingData;
-            if (cells == null || cells.Length == 0) return;
+            var raw = data.RawPathfindingData;
+            if (raw == null || raw.Length == 0) return;
+            // Same triggerable-blockade layer as Radar. Read once per area or
+            // throttled recovery, never per A* step. Keep raw for doorway checks.
+            var cells = raw;
+            try
+            {
+                var cleared = data.GetClearedPathfindingData();
+                if (cleared?.Length == raw.Length && cleared[0]?.Length == raw[0]?.Length)
+                    cells = cleared;
+            }
+            catch (Exception ex)
+            {
+                SetRuntimeStatus("Terrain", $"Using raw grid ({ex.GetType().Name})");
+            }
             if (refresh && _nav.Grid.Uses(cells)) return;
-            _nav.Grid.Load(cells, data.RawTerrainHeightData);
+            _nav.Grid.Load(cells, data.RawTerrainHeightData, raw);
             if (_startCommandAt != 0 && _firstMoveMs < 0)
                 _gridReadMs += Environment.TickCount64 - now;
         }
