@@ -1343,7 +1343,7 @@ private Random random = new Random();
                             var targetInfo = questLoot.GetComponent<Targetable>();
                             if (!targetInfo.isTargeted)
                                 MouseoverItem(questLoot);
-                            if (targetInfo.isTargeted)
+                            if (targetInfo.isTargeted && _pickUpManager.CanLoot(questLoot.GetComponent<WorldItem>()))
                             {
                                 PrepareForPluginMouseAction("Follower.Task.Loot.Click.Prepare");
                                 Mouse.LeftMouseDown();
@@ -1729,8 +1729,10 @@ private Random random = new Random();
             foreach (var e in GameController.EntityListWrapper.ValidEntitiesByType[ExileCore2.Shared.Enums.EntityType.WorldItem])
             {
                 if (!e.IsTargetable || e.DistancePlayer >= Settings.General.ClearPathDistance.Value) continue;
-                var item = e.GetComponent<WorldItem>()?.ItemEntity;
-                if (item?.Path != null && GameController.Files.BaseItemTypes.Translate(item.Path)?.ClassName == "QuestItem")
+                var drop = e.GetComponent<WorldItem>();
+                var item = drop?.ItemEntity;
+                if (item?.Path != null && GameController.Files.BaseItemTypes.Translate(item.Path)?.ClassName == "QuestItem" &&
+                    _pickUpManager.CanLoot(drop))
                     return e;
             }
             return null;

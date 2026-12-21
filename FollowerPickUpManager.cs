@@ -24,7 +24,6 @@ internal sealed class FollowerPickUpManager
     private const int MissingTargetGraceMs = 900;
     private const int MinMovementActionGapMs = 95;
     private const int MaxLabelsToInspect = 220;
-    private const int PlayerAllocationOwnerTokenOffset = 0x1D0;
     private const int FixedScanIntervalMs = 250;
     private const int FixedPauseBetweenPickupClicksMs = 650;
     private int _before = -1, _quantity;
@@ -464,7 +463,16 @@ internal sealed class FollowerPickUpManager
 
         var refreshed = FindTargetByEntityId(_currentTarget.EntityId);
         if (refreshed == null)
+        {
+            // A reservation can change during approach. Allow a new scan as soon as it expires.
+            var ground = _currentTarget.GroundEntity;
+            if (ground.IsValid && ground.Id == _currentTarget.EntityId && !CanLoot(ground.GetComponent<WorldItem>()))
+            {
+                Reset("Pickup allocation changed");
+                return false;
+            }
             return TickMissingTarget(now);
+        }
 
         refreshed.Attempts = _currentTarget.Attempts;
         _currentTarget = refreshed;
@@ -562,16 +570,15 @@ internal sealed class FollowerPickUpManager
             return true;
         }
 
-        var clickPos = GetClickPosition(_currentTarget.LabelElement, _currentTarget.ClientRect);
-        if (clickPos == Vector2.Zero)
-        {
-            BlacklistCurrent("invalid click position");
-            Reset("InvalidClickPosition");
-            return false;
-        }
-
         if (_hoverEntityId != _currentTarget.EntityId || _hoverClickAt == DateTime.MinValue)
         {
+            var clickPos = GetClickPosition(_currentTarget.LabelElement, _currentTarget.ClientRect);
+            if (clickPos == Vector2.Zero)
+            {
+                BlacklistCurrent("invalid click position");
+                Reset("InvalidClickPosition");
+                return false;
+            }
             _plugin.PrepareForPluginMouseAction("Follower.PickUp.Hover.Prepare");
             if (!Mouse.IsGuardLocked)
                 Mouse.SetCursorPosHuman2(clickPos);
@@ -600,8 +607,27 @@ internal sealed class FollowerPickUpManager
                 return true;
             }
         }
+        var ground = _currentTarget.GroundEntity;
+        if (!ground.IsValid || !ground.IsTargetable || !CanLoot(ground.GetComponent<WorldItem>()))
+        {
+            Reset("Pickup no longer available");
+            return false;
+        }
+
+        // Keep the exact hover point. A second random offset can hit an adjacent party drop.
+        var cursor = Mouse.GetCursorPositionVector();
+        var local = cursor - _plugin.GameController.Window.GetWindowRectangle().Location;
+        var labelRect = GetRect(_currentTarget.LabelElement, _currentTarget.ClientRect);
+        var targetable = ground.GetComponent<Targetable>();
+        bool targeted = targetable?.isTargeted ?? GetBool(_currentTarget.LabelElement, "HasShinyHighlight");
+        if (!targeted || !labelRect.Contains(local.X, local.Y))
+        {
+            _hoverClickAt = DateTime.MinValue;
+            _currentTarget.Attempts++;
+            return true;
+        }
         _plugin.PrepareForPluginMouseAction("Follower.PickUp.Click.Prepare");
-        bool sent = Mouse.TryPlaceAndClick(clickPos, 0);
+        bool sent = Mouse.TryPlaceAndClick(cursor, 0);
         _plugin.CompletePluginMouseAction("Follower.PickUp.Click.Complete");
         if (!sent)
         {
@@ -827,7 +853,7 @@ internal sealed class FollowerPickUpManager
             if (!IsLabelClickable(labelElement, clientRect))
                 return null;
 
-            if (IsAllocatedToOtherPlayer(groundEntity, itemEntity, labelElement, worldItem))
+            if (!CanLoot(worldItem))
                 return null;
 
             var itemData = new ItemData(itemEntity, groundEntity, _plugin.GameController);
@@ -1484,331 +1510,27 @@ internal sealed class FollowerPickUpManager
         return true;
     }
 
-    private bool IsAllocatedToOtherPlayer(Entity groundEntity, Entity itemEntity, object labelElement, WorldItem worldItem)
+    internal bool CanLoot(WorldItem item)
     {
-        // Prefer the fixed ExileCore2 PoE2 allocation data when available.
-        // WorldItem.AllocatedToPlayer contains an allocation owner token. The local player's
-        // matching token is stored on the Player component at +0x1D0 in the current ExileCore2 layout.
-        // Do not rely on AllocatedToSomeoneElse alone: it can be true for any allocated item,
-        // including loot allocated to this local client.
-        if (TryIsWorldItemAllocatedToOtherByOwnerToken(worldItem, out var isAllocatedToOtherByToken))
-            return isAllocatedToOtherByToken;
-
-        var localPlayerName = GetLocalPlayerName();
-        if (string.IsNullOrWhiteSpace(localPlayerName))
-            return false;
-
-        var labelText = NormalizeUiText(UiTextOf(labelElement));
-        if (LooksLikeAllocationText(labelText))
-            return !labelText.Contains(localPlayerName, StringComparison.OrdinalIgnoreCase);
-
-        foreach (var source in new object[] { groundEntity, itemEntity, labelElement, worldItem })
-        {
-            if (TryReadAllocationOwner(source, out var ownerName) && !string.IsNullOrWhiteSpace(ownerName))
-            {
-                if (IsFreeForAllOwner(ownerName))
-                    return false;
-
-                return !ownerName.Contains(localPlayerName, StringComparison.OrdinalIgnoreCase);
-            }
-        }
-
-        return false;
-    }
-
-    private bool TryIsWorldItemAllocatedToOtherByOwnerToken(WorldItem worldItem, out bool isAllocatedToOther)
-    {
-        isAllocatedToOther = false;
-
-        if (worldItem == null)
-            return false;
-
-        if (!TryReadUInt32Property(worldItem, "AllocatedToPlayer", out var allocatedToPlayer))
-            return false;
-
-        // 0 means no owner token / public loot.
-        if (allocatedToPlayer == 0)
-        {
-            isAllocatedToOther = false;
-            return true;
-        }
-
-        // If the allocation is no longer active/public, do not block the item.
-        if (!IsWorldItemAllocationStillReserved(worldItem))
-        {
-            isAllocatedToOther = false;
-            return true;
-        }
-
-        if (TryReadLocalPlayerAllocationOwnerTokenLow32(out var localOwnerToken) && localOwnerToken != 0)
-        {
-            isAllocatedToOther = allocatedToPlayer != localOwnerToken;
-            return true;
-        }
-
-        // If the local token cannot be resolved, keep the legacy behavior instead of hard-skipping.
-        return false;
-    }
-
-    private bool IsWorldItemAllocationStillReserved(WorldItem worldItem)
-    {
-        if (TryReadBoolProperty(worldItem, "IsPermanentlyAllocated", out var isPermanentlyAllocated) && isPermanentlyAllocated)
-            return true;
-
-        if (TryReadInt32Property(worldItem, "AllocatedToOtherTime", out var allocatedToOtherTime) && allocatedToOtherTime > 0)
-            return true;
-
-        if (TryReadDateTimeProperty(worldItem, "PublicTime", out var publicTime) && publicTime > DateTime.Now)
-            return true;
-
-        if (TryReadBoolProperty(worldItem, "AllocatedToSomeoneElse", out var allocatedToSomeoneElse) && allocatedToSomeoneElse)
-            return true;
-
-        return false;
-    }
-
-    private bool TryReadLocalPlayerAllocationOwnerTokenLow32(out uint ownerTokenLow32)
-    {
-        ownerTokenLow32 = 0;
-
+        if (item == null) return false;
         try
         {
-            var localPlayer = _plugin.GameController.Player;
-            if (localPlayer == null)
-                return false;
+            uint owner = item.AllocatedToPlayer;
+            if (owner == 0) return item.CanPickUp;
 
-            var playerComponent = localPlayer.GetComponent<Player>();
-            if (playerComponent == null)
-                return false;
+            bool reserved = item.IsPermanentlyAllocated || item.AllocatedToOtherTime > 0 ||
+                            item.PublicTime > DateTime.Now || item.AllocatedToSomeoneElse;
+            if (!reserved) return item.CanPickUp;
 
-            var playerComponentAddress = TryGetInt64PropertyValue(playerComponent, "Address");
-            if (playerComponentAddress <= 0)
-                return false;
-
-            return TryReadUInt32At(playerComponentAddress + PlayerAllocationOwnerTokenOffset, out ownerTokenLow32);
+            // Core exposes the same 32-bit token as signed on Player and unsigned on WorldItem.
+            int local = _plugin.GameController.Player?.GetComponent<Player>()?.AllocatedLootId ?? 0;
+            return local != 0 && unchecked((uint)local) == owner;
         }
         catch
         {
-            ownerTokenLow32 = 0;
+            // A later scan can retry once the allocation data is readable.
             return false;
         }
-    }
-
-    private bool TryReadUInt32At(long address, out uint value)
-    {
-        value = 0;
-        if (address <= 0)
-            return false;
-
-        try
-        {
-            var bytes = _plugin.GameController.Memory.ReadBytes(address, 4);
-            if (bytes == null || bytes.Length < 4)
-                return false;
-
-            value = BitConverter.ToUInt32(bytes, 0);
-            return true;
-        }
-        catch
-        {
-            value = 0;
-            return false;
-        }
-    }
-
-    private static bool TryReadUInt32Property(object source, string propertyName, out uint value)
-    {
-        value = 0;
-        try
-        {
-            var raw = source == null ? null : GetPropertyValue(source, propertyName);
-            if (raw == null)
-                return false;
-
-            value = Convert.ToUInt32(raw);
-            return true;
-        }
-        catch
-        {
-            value = 0;
-            return false;
-        }
-    }
-
-    private static bool TryReadInt32Property(object source, string propertyName, out int value)
-    {
-        value = 0;
-        try
-        {
-            var raw = source == null ? null : GetPropertyValue(source, propertyName);
-            if (raw == null)
-                return false;
-
-            value = Convert.ToInt32(raw);
-            return true;
-        }
-        catch
-        {
-            value = 0;
-            return false;
-        }
-    }
-
-    private static bool TryReadBoolProperty(object source, string propertyName, out bool value)
-    {
-        value = false;
-        try
-        {
-            var raw = source == null ? null : GetPropertyValue(source, propertyName);
-            if (raw == null)
-                return false;
-
-            value = Convert.ToBoolean(raw);
-            return true;
-        }
-        catch
-        {
-            value = false;
-            return false;
-        }
-    }
-
-    private static bool TryReadDateTimeProperty(object source, string propertyName, out DateTime value)
-    {
-        value = DateTime.MinValue;
-        try
-        {
-            var raw = source == null ? null : GetPropertyValue(source, propertyName);
-            if (raw == null)
-                return false;
-
-            if (raw is DateTime dateTime)
-            {
-                value = dateTime;
-                return true;
-            }
-
-            return DateTime.TryParse(raw.ToString(), out value);
-        }
-        catch
-        {
-            value = DateTime.MinValue;
-            return false;
-        }
-    }
-
-    private static long TryGetInt64PropertyValue(object source, string propertyName)
-    {
-        try
-        {
-            var value = source == null ? null : GetPropertyValue(source, propertyName);
-            if (value == null)
-                return 0;
-
-            return Convert.ToInt64(value);
-        }
-        catch
-        {
-            return 0;
-        }
-    }
-
-    private string GetLocalPlayerName()
-    {
-        try { return _plugin.GameController.Player?.GetComponent<Player>()?.PlayerName; }
-        catch { return null; }
-    }
-
-    private static bool LooksLikeAllocationText(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-            return false;
-
-        return text.Contains("allocated", StringComparison.OrdinalIgnoreCase) ||
-               text.Contains("allocation", StringComparison.OrdinalIgnoreCase) ||
-               text.Contains("reserved", StringComparison.OrdinalIgnoreCase) ||
-               text.Contains("owner", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsFreeForAllOwner(string ownerName)
-    {
-        return ownerName.Equals("None", StringComparison.OrdinalIgnoreCase) ||
-               ownerName.Equals("FreeForAll", StringComparison.OrdinalIgnoreCase) ||
-               ownerName.Equals("Free For All", StringComparison.OrdinalIgnoreCase) ||
-               ownerName.Equals("FFA", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool TryReadAllocationOwner(object source, out string ownerName)
-    {
-        ownerName = null;
-        if (source == null)
-            return false;
-
-        try
-        {
-            var flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            foreach (var property in source.GetType().GetProperties(flags))
-            {
-                if (property.GetIndexParameters().Length != 0)
-                    continue;
-
-                var propertyName = property.Name;
-                var isAllocationProperty =
-                    propertyName.Contains("Alloc", StringComparison.OrdinalIgnoreCase) ||
-                    propertyName.Equals("OwnerName", StringComparison.OrdinalIgnoreCase) ||
-                    propertyName.Contains("AssignedTo", StringComparison.OrdinalIgnoreCase) ||
-                    propertyName.Contains("ReservedFor", StringComparison.OrdinalIgnoreCase);
-
-                if (!isAllocationProperty)
-                    continue;
-
-                object value;
-                try { value = property.GetValue(source); }
-                catch { continue; }
-
-                if (value == null)
-                    continue;
-
-                if (value is string stringValue && !string.IsNullOrWhiteSpace(stringValue))
-                {
-                    ownerName = NormalizeUiText(stringValue);
-                    return true;
-                }
-
-                var nestedName = TryReadNameLikeProperty(value);
-                if (!string.IsNullOrWhiteSpace(nestedName))
-                {
-                    ownerName = NormalizeUiText(nestedName);
-                    return true;
-                }
-            }
-        }
-        catch
-        {
-        }
-
-        return false;
-    }
-
-    private static string TryReadNameLikeProperty(object source)
-    {
-        if (source == null)
-            return null;
-
-        foreach (var name in new[] { "PlayerName", "Name", "OwnerName", "AllocatedTo", "AllocatedToPlayer" })
-        {
-            try
-            {
-                var property = source.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                if (property?.GetValue(source) is string value && !string.IsNullOrWhiteSpace(value))
-                    return value;
-            }
-            catch
-            {
-            }
-        }
-
-        return null;
     }
 
     private static string UiTextOf(object element)

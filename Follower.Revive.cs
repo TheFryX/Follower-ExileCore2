@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using ExileCore2.PoEMemory;
+using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Enums;
 
 namespace Follower;
@@ -19,6 +20,10 @@ public partial class Follower
     private long _reviveMissSince, _reviveAimAt;
     private bool _reviveRetried;
     private long _reviveDownAt;
+    private Vector3 _reviveDestination, _reviveProgressPos;
+    private long _reviveProgressAt, _nextReviveStep, _reviveReadyAt, _outOfRangeSince;
+    private long _skipApproachUntil, _skipPromptUntil, _skippedLabel;
+    private uint _skippedEntity;
     private int _reviveDownCount, _reviveUpCount;
     private string _lastReviveInput = "No button event yet";
 
@@ -74,6 +79,32 @@ public partial class Follower
             return false;
         }
         _nextReviveScan = now + 250;
+        // Defer the first distant ally until both label sources have had a chance
+        // to provide an in-range target. Keep the existing scan budgets.
+        (Element Entry, Element Container, Element Caption, Entity Target, int Index) distant = default;
+        bool Consider(Element entry, Element parent, Entity entity, int index)
+        {
+            int budget = 32;
+            var caption = FindReviveCaption(entry, 4, ref budget);
+            if (caption == null) return false;
+            if (string.Equals(ReviveCaptionText(caption), ApproachCaption, StringComparison.OrdinalIgnoreCase))
+            {
+                if (now >= _skipApproachUntil && distant.Entry == null &&
+                    Settings.General.MovementKey.Value != System.Windows.Forms.Keys.None)
+                {
+                    entity ??= entry.Entity;
+                    if (ReviveDestination(entity) != Vector3.Zero || TryRevivePoint(caption, out _))
+                        distant = (entry, parent, caption, entity, index);
+                }
+                return false;
+            }
+            if (!TryRevivePoint(caption, out _)) return false;
+            entity ??= entry.Entity;
+            if (now < _skipPromptUntil && (entry.Address == _skippedLabel ||
+                (_skippedEntity != 0 && entity?.Id == _skippedEntity))) return false;
+            return BeginRevive(entry, parent, caption, entity, index, now);
+        }
+
         var ui = GameController.IngameState.IngameUi;
         var labels = ui.ItemsOnGroundLabelsVisible;
         int count = labels?.Count ?? 0;
@@ -83,11 +114,7 @@ public partial class Follower
             int index = _reviveScanIndex++;
             var ground = labels[index];
             if (ground?.Label == null || ground.ItemOnGround?.Type == EntityType.WorldItem) continue;
-            if (BeginRevive(ground.Label, null, ground.ItemOnGround?.Id ?? 0, now))
-            {
-                _lockedGroundIndex = index;
-                return true;
-            }
+            if (Consider(ground.Label, null, ground.ItemOnGround, index)) return true;
         }
 
         // The captured hover belongs to ItemsOnGroundLabelElement/0/0/<entry>.
@@ -100,22 +127,43 @@ public partial class Follower
         {
             _reviveUiIndex %= entries;
             var entry = container.GetChildAtIndex(_reviveUiIndex++);
-            if (BeginRevive(entry, container, 0, now)) return true;
+            if (Consider(entry, container, null, -1)) return true;
         }
+        if (distant.Entry != null && BeginRevive(distant.Entry, distant.Container, distant.Caption,
+            distant.Target, distant.Index, now)) return true;
         _reviveStatus = $"Searching ({count} labels, {entries} UI entries)";
         return false;
     }
 
-    private bool BeginRevive(Element entry, Element container, uint entityId, long now)
+    private Vector3 ReviveDestination(Entity entity)
     {
-        int budget = 32;
-        var caption = FindReviveCaption(entry, 4, ref budget);
-        if (caption == null) return false;
+        if (entity?.IsValid != true || entity.Id == GameController.Player.Id) return Vector3.Zero;
+        var pos = entity.Pos;
+        return float.IsFinite(pos.LengthSquared()) && (pos.X != 0 || pos.Y != 0) ? pos : Vector3.Zero;
+    }
+
+    private bool TryRevivePoint(Element caption, out Vector2 point)
+    {
+        var window = GameController.Window.GetWindowRectangle();
+        var rect = caption.GetClientRect();
+        var local = rect.Center;
+        point = local + window.Location;
+        return rect.Width > 0 && rect.Height > 0 && local.X > 0 && local.Y > 0 &&
+            local.X < window.Width && local.Y < window.Height && Mouse.IsPointReasonable(point);
+    }
+
+    private bool BeginRevive(Element entry, Element container, Element caption, Entity entity, int index, long now)
+    {
+        _lockedGroundIndex = index;
         _reviveLabel = entry;
         _reviveContainer = container;
         _reviveText = caption;
         _reviveStarted = now;
-        _reviveEntityId = container == null ? entityId : entry.Entity?.Id ?? 0;
+        _reviveEntityId = entity?.Id ?? 0;
+        _reviveDestination = ReviveDestination(entity);
+        _reviveProgressPos = GameController.Player.Pos;
+        _reviveProgressAt = now;
+        _nextReviveStep = _reviveReadyAt = _outOfRangeSince = 0;
         _reviveMissingSince = 0;
         _reviveMissSince = _reviveAimAt = 0;
         _reviveRetried = false;
@@ -142,7 +190,7 @@ public partial class Follower
                 return row?.Label != null && (_reviveEntityId != 0 ? row.ItemOnGround?.Id == _reviveEntityId :
                     row.Label.Address == _reviveLabel.Address);
             }
-            if (_lockedGroundIndex < visible.Count && MatchesRow(_lockedGroundIndex))
+            if (_lockedGroundIndex >= 0 && _lockedGroundIndex < visible.Count && MatchesRow(_lockedGroundIndex))
                 return visible[_lockedGroundIndex].Label;
             for (int i = 0; i < visible.Count; i++)
             {
@@ -170,13 +218,60 @@ public partial class Follower
         if (_reviveMissingSince == 0) _reviveMissingSince = now;
         _reviveStatus = "Waiting for selected revive prompt";
         // A short confirmation avoids releasing LMB on a single missing animation frame.
-        return now - _reviveMissingSince < (_revivePressed ? 96 : 650);
+        if (now - _reviveMissingSince < (_revivePressed ? 96 : 160)) return true;
+        _nextReviveScan = _nextDecision = 0;
+        return false;
+    }
+
+    private bool SkipRevive(long now, bool distant)
+    {
+        // A persistent prompt must not take control again in the same Render.
+        // Ready allies are still eligible during the approach cooldown.
+        if (distant) _skipApproachUntil = now + 4000;
+        else
+        {
+            _skippedEntity = _reviveEntityId;
+            _skippedLabel = _reviveLabel.Address;
+            _skipPromptUntil = now + 3000;
+        }
+        _nextDecision = _nextReviveScan = 0;
+        return false;
+    }
+
+    private bool ApproachRevive(long now)
+    {
+        _reviveAimAt = _reviveReadyAt = 0;
+        if (now - _reviveStarted >= 4000) return SkipRevive(now, true);
+        if (now < _nextReviveStep) return true;
+        _nextReviveStep = now + 64;
+        var player = GameController.Player.Pos;
+        if (FollowNavigation.Distance(player, _reviveProgressPos) >= 20)
+        {
+            _reviveProgressPos = player;
+            _reviveProgressAt = now;
+        }
+        if (now - _reviveProgressAt >= 900 || Mouse.LeftAlreadyDown())
+            return SkipRevive(now, true);
+
+        if (_reviveDestination != Vector3.Zero)
+            WalkToInteraction(_reviveDestination);
+        else if (TryRevivePoint(_reviveText, out var point))
+        {
+            // Some HUD prompts have no world entity. Use only a visible caption.
+            if (TryMoveCursorForMovement(point)) QueueMovementKeyTap();
+        }
+        else return SkipRevive(now, true);
+        _reviveStatus = "Approaching ally";
+        SetRuntimeStatus("Revive", _reviveStatus);
+        return true;
     }
 
     private bool ContinueRevive()
     {
         long now = Environment.TickCount64;
-        if (now - _reviveStarted > 15000) return false;
+        if (_revivePressed && now - _reviveDownAt >= 15000) return SkipRevive(now, false);
+        if (!_revivePressed && _reviveReadyAt != 0 && now - _reviveReadyAt >= 1000)
+            return SkipRevive(now, false);
         if (now >= _nextReviveValidation)
         {
             _nextReviveValidation = now + 32;
@@ -195,6 +290,21 @@ public partial class Follower
         {
             if (now < _nextReviveButtonCheck) return true;
             _nextReviveButtonCheck = now + 80;
+            // Knockback can put a previously valid hold out of range. Ignore
+            // brief caption flicker, then release before resuming movement.
+            if (string.Equals(ReviveCaptionText(_reviveText), ApproachCaption, StringComparison.OrdinalIgnoreCase))
+            {
+                if (_outOfRangeSince == 0) _outOfRangeSince = now;
+                if (now - _outOfRangeSince >= 320)
+                {
+                    ReleaseReviveButton();
+                    _outOfRangeSince = _reviveMissSince = 0;
+                    _reviveProgressAt = now;
+                    _reviveProgressPos = GameController.Player.Pos;
+                    return ApproachRevive(now);
+                }
+            }
+            else _outOfRangeSince = 0;
             if (Mouse.LeftAlreadyDown())
             {
                 _reviveMissSince = 0;
@@ -213,17 +323,13 @@ public partial class Follower
             return true;
         }
         if (!_reviveText.IsVisible) return AwaitLockedRevive(now);
-        var window = GameController.Window.GetWindowRectangle();
-        var rect = _reviveText.GetClientRect();
-        var local = rect.Center;
-        var point = local + window.Location;
-        if (rect.Width <= 0 || rect.Height <= 0 || local.X <= 0 || local.Y <= 0 || local.X >= window.Width || local.Y >= window.Height ||
-            !Mouse.IsPointReasonable(point)) return AwaitLockedRevive(now);
         var text = ReviveCaptionText(_reviveText);
-        bool approach = string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase);
-        if (!approach && !string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase)) return AwaitLockedRevive(now);
-        if (Mouse.LeftAlreadyDown()) return true;
+        if (string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase)) return ApproachRevive(now);
+        if (!string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase)) return AwaitLockedRevive(now);
+        if (_reviveReadyAt == 0) _reviveReadyAt = now;
         ReleaseMovementKeyNow();
+        if (!TryRevivePoint(_reviveText, out var point)) return SkipRevive(now, false);
+        if (Mouse.LeftAlreadyDown()) return true;
         // Let the client process the cursor move before pressing. Re-read geometry on the next frame.
         if (_reviveAimAt == 0 || !CursorInsideReviveCaption())
         {
@@ -248,7 +354,8 @@ public partial class Follower
         _reviveDownAt = now;
         _nextReviveButtonCheck = now + 100;
         _revivePressed = true;
-        _reviveStatus = approach ? "LMB down on Approach to revive" : "LMB down on Revive";
+        _reviveReadyAt = 0;
+        _reviveStatus = "LMB down on Revive";
         SetRuntimeStatus("Revive", _reviveStatus);
         return true;
     }

@@ -68,6 +68,7 @@ public partial class Follower
         if (area)
         {
             EndRevive();
+            _skipApproachUntil = _skipPromptUntil = _nextReviveScan = 0;
             _tradeInventoryDump?.Cancel();
             _partyTeleport?.ResetPending();
             ForgetLeaderExit();
