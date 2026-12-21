@@ -10,7 +10,19 @@ public partial class Follower
     private Element _reviveLabel, _reviveText;
     private bool _revivePressed;
     private long _nextReviveScan, _reviveStarted, _nextReviveValidation;
-    private int _reviveScanIndex;
+    private int _reviveScanIndex, _reviveUiIndex;
+    private Element _reviveContainer;
+    private string _reviveStatus = "Waiting for follow";
+    private long _reviveHoverSince;
+
+    private static string ReviveCaptionText(Element element)
+    {
+        var text = element.TextNoTags;
+        if (string.IsNullOrWhiteSpace(text)) text = element.Text;
+        return NormalizeUiText(text);
+    }
+
+    private const string ApproachCaption = "Approach to revive";
 
     private bool CanRevive() =>
         Settings.General.ReviveAllies.Value && Settings.General.IsFollowEnabled.Value &&
@@ -20,16 +32,18 @@ public partial class Follower
         !IsInventoryOpen() && GameController.IngameState.IngameUi.TradeWindow?.IsVisible != true;
 
     // The hourglass can be a container with no text. Aim at its visible caption.
-    private static Element FindReviveCaption(Element element, int depth)
+    private static Element FindReviveCaption(Element element, int depth, ref int budget)
     {
-        if (element == null || !element.IsVisible) return null;
-        if (string.Equals(element.TextNoTags?.Trim(), "Revive", StringComparison.OrdinalIgnoreCase))
+        if (--budget < 0 || element == null || !element.IsVisible) return null;
+        var text = ReviveCaptionText(element);
+        if (string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase))
             return element;
         if (depth == 0) return null;
         int count = (int)Math.Min(element.ChildCount, 8);
-        for (int i = 0; i < count; ++i)
+        for (int i = 0; i < count && budget > 0; ++i)
         {
-            var caption = FindReviveCaption(element.GetChildAtIndex(i), depth - 1);
+            var caption = FindReviveCaption(element.GetChildAtIndex(i), depth - 1, ref budget);
             if (caption != null) return caption;
         }
         return null;
@@ -40,27 +54,54 @@ public partial class Follower
         long now = Environment.TickCount64;
         if (now < _nextReviveScan) return false;
         _nextReviveScan = now + 250;
-        if (!CanRevive() || Mouse.LeftAlreadyDown()) return false;
-        var labels = GameController.IngameState.IngameUi.ItemsOnGroundLabelsVisible;
+        if (!CanRevive() || Mouse.LeftAlreadyDown())
+        {
+            _reviveStatus = "Waiting for free input";
+            return false;
+        }
+        var ui = GameController.IngameState.IngameUi;
+        var labels = ui.ItemsOnGroundLabelsVisible;
         int count = labels?.Count ?? 0;
         for (int i = 0; i < Math.Min(count, 24); i++)
         {
             _reviveScanIndex %= count;
             var ground = labels[_reviveScanIndex++];
             if (ground?.Label == null || ground.ItemOnGround?.Type == EntityType.WorldItem) continue;
-            var caption = FindReviveCaption(ground.Label, 2);
-            if (caption == null) continue;
-            _reviveLabel = ground.Label;
-            _reviveText = caption;
-            _reviveStarted = now;
-            _nextReviveValidation = now + 200;
-            ResetMovement();
-            ResetPendingPortalClick();
-            ResetPendingArenaTransitionClick();
-            if (_pickUpManager?.IsActive == true) _pickUpManager.Reset("Revive");
-            if (ContinueRevive()) return true;
-            EndRevive();
+            if (BeginRevive(ground.Label, null, now)) return true;
         }
+
+        // The captured hover belongs to ItemsOnGroundLabelElement/0/0/<entry>.
+        // Some HUD entries have no corresponding ItemsOnGroundLabelsVisible row.
+        var layer = ui.ItemsOnGroundLabelElement;
+        var group = layer?.ChildCount > 0 ? layer.GetChildAtIndex(0) : null;
+        var container = group?.ChildCount > 0 ? group.GetChildAtIndex(0) : null;
+        int entries = (int)(container?.ChildCount ?? 0);
+        for (int i = 0; i < Math.Min(entries, 12); i++)
+        {
+            _reviveUiIndex %= entries;
+            var entry = container.GetChildAtIndex(_reviveUiIndex++);
+            if (BeginRevive(entry, container, now)) return true;
+        }
+        _reviveStatus = $"Searching ({count} labels, {entries} UI entries)";
+        return false;
+    }
+
+    private bool BeginRevive(Element entry, Element container, long now)
+    {
+        int budget = 32;
+        var caption = FindReviveCaption(entry, 4, ref budget);
+        if (caption == null) return false;
+        _reviveLabel = entry;
+        _reviveContainer = container;
+        _reviveText = caption;
+        _reviveStarted = _reviveHoverSince = now;
+        _nextReviveValidation = now + 200;
+        ResetMovement();
+        ResetPendingPortalClick();
+        ResetPendingArenaTransitionClick();
+        if (_pickUpManager?.IsActive == true) _pickUpManager.Reset("Revive");
+        if (ContinueRevive()) return true;
+        EndRevive();
         return false;
     }
 
@@ -72,10 +113,24 @@ public partial class Follower
         if (now >= _nextReviveValidation)
         {
             _nextReviveValidation = now + 200;
-            var visible = GameController.IngameState.IngameUi.ItemsOnGroundLabelsVisible;
-            if (visible == null || !System.Linq.Enumerable.Any(visible, x => x?.Label?.Address == _reviveLabel.Address) ||
-                FindReviveCaption(_reviveLabel, 2)?.Address != _reviveText.Address)
-                return false;
+            if (_reviveContainer != null)
+            {
+                var index = _reviveLabel.IndexInParent ?? -1;
+                if (index < 0 || index >= _reviveContainer.ChildCount ||
+                    _reviveContainer.GetChildAtIndex(index)?.Address != _reviveLabel.Address) return false;
+            }
+            else
+            {
+                var visible = GameController.IngameState.IngameUi.ItemsOnGroundLabelsVisible;
+                if (visible == null || !System.Linq.Enumerable.Any(visible, x => x?.Label?.Address == _reviveLabel.Address)) return false;
+            }
+            int budget = 32;
+            if (!_revivePressed)
+            {
+                var caption = FindReviveCaption(_reviveLabel, 4, ref budget);
+                if (caption == null) return false;
+                _reviveText = caption;
+            }
         }
         var window = GameController.Window.GetWindowRectangle();
         var local = _reviveText.GetClientRect().Center;
@@ -86,28 +141,48 @@ public partial class Follower
             !Mouse.SetCursorPos((int)point.X, (int)point.Y)) return false;
         if (!_revivePressed)
         {
-            if (Mouse.LeftAlreadyDown() || now - _reviveStarted > 650) return false;
+            _reviveStatus = "Prompt found, checking hover";
+            if (Mouse.LeftAlreadyDown() || now - _reviveHoverSince > 900) return false;
             if (now - _reviveStarted < 45) return true;
             var hover = GameController.IngameState.UIHover;
             bool matched = false;
             for (int i = 0; i < 6 && hover != null; i++, hover = hover.Parent)
             {
-                if (hover.Address != _reviveLabel.Address && hover.Address != _reviveText.Address) continue;
+                if (hover.Address != _reviveLabel.Address && hover.Address != _reviveText.Address)
+                {
+                    // The client can report the clickable parent of a decorative caption.
+                    if (i != 0 || _reviveLabel.Parent?.Address != hover.Address ||
+                        hover.ChildCount != 1 || hover.Address == _reviveContainer?.Address) continue;
+                }
                 matched = true;
                 break;
             }
             if (!matched) return true;
+            var text = ReviveCaptionText(_reviveText);
+            if (string.Equals(text, ApproachCaption, StringComparison.OrdinalIgnoreCase))
+            {
+                _reviveHoverSince = now;
+                QueueMovementKeyTap();
+                _reviveStatus = "Approaching ally";
+                SetRuntimeStatus("Revive", _reviveStatus);
+                return true;
+            }
+            if (!string.Equals(text, "Revive", StringComparison.OrdinalIgnoreCase)) return false;
+            ReleaseMovementKeyNow();
+            _reviveStarted = now;
             _revivePressed = true;
             Mouse.LeftMouseDown();
         }
         SetRuntimeStatus("Revive", "Holding left mouse on ally");
+        _reviveStatus = "Holding left mouse";
         return true;
     }
 
     private void EndRevive()
     {
+        if (_reviveLabel != null) ReleaseMovementKeyNow();
         if (_revivePressed) Mouse.LeftMouseUp();
         _revivePressed = false;
-        _reviveLabel = _reviveText = null;
+        _reviveLabel = _reviveText = _reviveContainer = null;
     }
 }

@@ -1541,6 +1541,7 @@ private Random random = new Random();
             if (!string.IsNullOrWhiteSpace(_runtimeTarget)) DrawLine($"Target: {_runtimeTarget}");
             DrawLine($"Follow: {Settings.General.IsFollowEnabled.Value} | Chat paused: {_pausedByPartyChatCommand} | Whole paused: {_wholePluginPausedByPartyChatCommand}");
             DrawLine($"Tasks: {_tasks?.Count ?? 0} | Watchdog resets: {_watchdogResetCount}");
+            if (Settings.General.ReviveAllies.Value) DrawLine("Revive: " + _reviveStatus);
             if (_startCommandAt != 0 && !Settings.Navigation.Classic.Value)
             {
                 var elapsed = Environment.TickCount64 - _startCommandAt;
