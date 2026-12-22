@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using ExileCore2.PoEMemory;
+using ExileCore2.PoEMemory.Components;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Enums;
 
@@ -21,6 +22,9 @@ public partial class Follower
     private bool _reviveRetried;
     private long _reviveDownAt;
     private Entity _reviveAlly;
+    private bool _reviveChannelStarted;
+    private long _reviveActionMissingSince;
+    private uint _reviveActionTarget;
     private Vector3 _reviveDownPosition;
     private bool _reviveProgressSeen, _reviveProgressVisible;
     private string _reviveReleaseReason;
@@ -342,6 +346,51 @@ public partial class Follower
         return true;
     }
 
+    // A confirmed channel owns the mouse even when the HUD still says Approach.
+    // The target can become zero during a shared revive. Keep the last known
+    // player and never treat animation fraction (or a missing target) as success.
+    private bool ReadReviveAction(out Entity target, out bool sampled)
+    {
+        target = null;
+        sampled = false;
+        bool active = false;
+        try
+        {
+            if (!GameController.Player.TryGetComponent<Actor>(out var actor) || actor == null)
+                return false;
+            active = actor.Animation == AnimationE.Revive;
+            var action = actor.CurrentAction;
+            if (!active) active = string.Equals(action?.Skill?.InternalName, "RevivePlayer", StringComparison.OrdinalIgnoreCase);
+            sampled = true;
+            if (active) target = action?.Target;
+        }
+        catch
+        {
+            // The action and its target can disappear between Core reads.
+        }
+        return active;
+    }
+
+    private bool ReviveAllyAlive(Entity target)
+    {
+        try
+        {
+            if (target != null && target.IsValid && target.Type == EntityType.Player &&
+                target.Id != 0 && target.Id != GameController.Player.Id &&
+                (_reviveActionTarget == 0 || target.Id == _reviveActionTarget) && !target.IsAlive)
+            {
+                _reviveActionTarget = target.Id;
+                _reviveAlly = target;
+            }
+            if (_reviveAlly == null) return false;
+            var expected = _reviveActionTarget != 0 ? _reviveActionTarget : _reviveEntityId;
+            if (_reviveAlly.IsValid && _reviveAlly.Id == expected) return _reviveAlly.IsAlive;
+            _reviveAlly = null;
+        }
+        catch { _reviveAlly = null; }
+        return false;
+    }
+
     private bool ContinueRevive()
     {
         long now = Environment.TickCount64;
@@ -353,13 +402,31 @@ public partial class Follower
         if (now >= _nextReviveValidation)
         {
             _nextReviveValidation = now + 32;
-            if (_revivePressed && _reviveAlly != null)
+            if (_revivePressed)
             {
-                if (!_reviveAlly.IsValid || _reviveAlly.Id != _reviveEntityId) _reviveAlly = null;
-                else if (_reviveAlly.IsAlive)
+                bool active = ReadReviveAction(out var target, out bool sampled);
+                if (ReviveAllyAlive(target))
                 {
                     _reviveReleaseReason = "ally alive";
                     return SkipRevive(now, false);
+                }
+                if (active)
+                {
+                    _reviveChannelStarted = true;
+                    _reviveActionMissingSince = 0;
+                    _reviveMissingSince = _reviveMissSince = _outOfRangeSince = 0;
+                    _reviveStatus = "RevivePlayer active - holding LMB";
+                    return true;
+                }
+                if (_reviveChannelStarted)
+                {
+                    // Confirm the end across frames. No movement, retargeting or
+                    // additional DOWN events while the channel is in doubt.
+                    if (_reviveActionMissingSince == 0) _reviveActionMissingSince = now;
+                    if (now - _reviveActionMissingSince < (sampled ? 240 : 650)) return true;
+                    _reviveReleaseReason = "revive action ended";
+                    _nextReviveScan = _nextDecision = 0;
+                    return false;
                 }
             }
             var entry = FindLockedReviveEntry();
@@ -379,6 +446,7 @@ public partial class Follower
             _reviveText = caption;
             _reviveMissingSince = 0;
         }
+        if (_revivePressed && _reviveChannelStarted) return true;
         if (_reviveMissingSince != 0) return true; // Re-evaluate only on a fresh UI sample.
         if (_revivePressed)
         {
@@ -471,6 +539,10 @@ public partial class Follower
         _reviveDownCount++;
         _lastReviveInput = "DOWN accepted";
         _reviveDownAt = now;
+        _reviveActionTarget = 0;
+        _reviveChannelStarted = false;
+        _reviveActionMissingSince = 0;
+        _nextReviveValidation = now;
         _reviveDownPosition = GameController.Player.Pos;
         _reviveProgressSeen = _reviveProgressVisible = false;
         _reviveReleaseReason = "cancelled";
@@ -531,5 +603,8 @@ public partial class Follower
         ReleaseReviveButton();
         _reviveLabel = _reviveText = _reviveContainer = null;
         _reviveAlly = null;
+        _reviveChannelStarted = false;
+        _reviveActionMissingSince = 0;
+        _reviveActionTarget = 0;
     }
 }
