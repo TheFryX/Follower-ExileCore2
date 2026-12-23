@@ -32,6 +32,11 @@ internal static class BannerBindings
         return true;
     }
 
+    // The navigation scheduler owns both held keys. A banner must never release
+    // them or press a stale binding that has just been remapped to movement.
+    internal static bool CanPress(Keys banner, Keys heldMove, Keys heldSprint) =>
+        banner != Keys.None && banner != heldMove && banner != heldSprint;
+
     internal static bool Safe(Keys key, int index, int enabled, ReadOnlySpan<Keys> keys,
         Keys move, Keys sprint, Keys toggle, Keys panic)
     {

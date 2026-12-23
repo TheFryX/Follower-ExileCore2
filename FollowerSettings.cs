@@ -866,8 +866,8 @@ public class BannerSupportSettings
     [Menu("Refresh before expiry (ms)", "Only when the leader has a finite aura timer. Zero waits for the aura to disappear.")]
     public RangeNode<int> RefreshMs { get; set; } = new(1500, 0, 3000);
 
-    [Menu("Gap between banners (ms)", "Minimum delay between different banners. No blocking waits.")]
-    public RangeNode<int> GapMs { get; set; } = new(500, 150, 1000);
+    [Menu("Gap between banners (ms)", "Minimum gap between attempts across all banners, including while sprinting. Start at 150 ms.")]
+    public RangeNode<int> GapMs { get; set; } = new(150, 100, 1000);
 
     [Menu("Show banner status", "Display leader coverage, current / maximum Glory and reasons for waiting. Independent of the diagnostics overlay.")]
     public ToggleNode ShowStatus { get; set; } = new(false);

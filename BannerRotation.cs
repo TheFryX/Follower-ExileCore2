@@ -27,7 +27,7 @@ internal sealed class BannerRotation
     internal const int Count = 3;
     private struct Slot
     {
-        internal long RetryAt, SentAt, MissingSince;
+        internal long RetryAt, MissingSince;
         internal float PreviousSeconds;
         internal bool Pending, WasPresent;
         internal int Misses;
@@ -52,24 +52,29 @@ internal sealed class BannerRotation
 
     internal bool Waiting(int index) => _slots[index].Pending;
     internal long RetryIn(int index, long now) => Math.Max(0, _slots[index].RetryAt - now);
+    internal bool GapElapsed(long now) => now >= _nextCast;
 
     internal void Observe(int index, BannerAura aura, long now)
     {
         ref var slot = ref _slots[index];
         if (aura.Present) slot.MissingSince = 0;
-        else if (slot.MissingSince == 0) slot.MissingSince = now;
+        else if (slot.MissingSince == 0)
+        {
+            slot.MissingSince = now;
+            // A confirmed aura can leave the moving leader almost immediately.
+            // Never carry the previous cast's retry delay into a fresh loss.
+            if (slot.WasPresent && !slot.Pending) slot.RetryAt = 0;
+        }
         if (aura.Present && (!slot.WasPresent || aura.Seconds > slot.PreviousSeconds + .25f))
         {
             slot.Pending = false;
             slot.Misses = 0;
+            slot.RetryAt = 0;
         }
-        else if (slot.Pending && now - slot.SentAt >= 900)
+        else if (slot.Pending && now >= slot.RetryAt)
         {
             slot.Pending = false;
-            slot.Misses = Math.Min(4, slot.Misses + 1);
-            // Give the server time to report the aura. Back off independently if out
-            // of range or a skill is unavailable despite the client's ready flag.
-            slot.RetryAt = slot.SentAt + (slot.Misses switch { 1 => 950, 2 => 1600, 3 => 3000, _ => 5000 });
+            slot.Misses = Math.Min(2, slot.Misses + 1);
         }
         slot.WasPresent = aura.Present;
         slot.PreviousSeconds = aura.Seconds;
@@ -88,7 +93,7 @@ internal sealed class BannerRotation
             var aura = leader[i];
             if (!aura.Due(refreshMs)) continue;
             // Do not spend a full charge on one lost frame of the leader's buff list.
-            if (!aura.Present && (slot.MissingSince == 0 || now - slot.MissingSince < 65)) continue;
+            if (!aura.Present && (slot.MissingSince == 0 || now - slot.MissingSince < 24)) continue;
             float priority = aura.Present ? aura.Seconds : 0;
             if (priority >= best) continue;
             choice = i;
@@ -101,8 +106,9 @@ internal sealed class BannerRotation
     {
         ref var slot = ref _slots[index];
         slot.Pending = true;
-        slot.SentAt = now;
-        slot.RetryAt = now + 900;
+        // Wait for this banner's cast and server acknowledgement independently.
+        // Different banners can still use the configured short gap.
+        slot.RetryAt = now + 500 + slot.Misses * 100;
         _nextCast = now + Math.Max(100, gapMs);
         _cursor = (index + 1) % Count;
     }

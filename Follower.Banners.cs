@@ -68,9 +68,24 @@ public partial class Follower
     {
         try
         {
-            if (snapshot == null || !snapshot.TryGetValue(skill.Address, out var item) || item == null ||
-                item.SkillAddress != skill.Address || item.SkillId != skill.Id || item.SkillId2 != skill.Id2)
-                return default;
+            if (snapshot == null) return default;
+            var id = skill.Id;
+            var id2 = skill.Id2;
+            if (!snapshot.TryGetValue(skill.Address, out var item) || item == null ||
+                item.SkillAddress != skill.Address || item.SkillId != id || item.SkillId2 != id2)
+            {
+                // The UI can expose a different ActorSkill object from the Glory component.
+                // Id alone is shared by all three banners, Id2 by both weapon sets.
+                item = null;
+                foreach (var other in snapshot.Values)
+                {
+                    if (other == null || other.SkillId != id || other.SkillId2 != id2) continue;
+                    if (item != null) return default;
+                    item = other;
+                }
+                if (item == null || BannerRotation.SkillId(item.Skill?.Name) != BannerRotation.SkillId(skill.Name))
+                    return default;
+            }
             return BannerGlory.Validate(item.Glory,
                 skill.GetStat(GameStat.VirtualAmountOfGloryRequired),
                 skill.GetStat(GameStat.VirtualMaximumAmountOfGlory));
@@ -174,7 +189,7 @@ public partial class Follower
         }
         long now = Environment.TickCount64;
         if (now < _nextBannerCheck) return;
-        _nextBannerCheck = now + 80;
+        _nextBannerCheck = now + 24;
         using var scope = ProfileScope("Follower.Buffs.Banners");
         try
         {
@@ -191,6 +206,22 @@ public partial class Follower
             float distance = FollowNavigation.Distance(player, leader);
             if (!float.IsFinite(distance) || distance > cfg.MaxDistance.Value)
             { _bannerStatus = "Closing distance"; return; }
+            int enabled = EnabledBanners(cfg);
+            if (enabled == 0) { _bannerStatus = "No banners selected"; return; }
+            bool showStatus = cfg.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value;
+
+            if (!ReadBannerAuras(target, _leaderAuras))
+            { _bannerStatus = "Waiting for buffs / grace period"; return; }
+            int needed = 0, invalid = 0, equipped = 0, ready = 0;
+            for (int i = 0; i < BannerRotation.Count; i++)
+            {
+                _banners.Observe(i, _leaderAuras[i], now);
+                if (_leaderAuras[i].Due(cfg.RefreshMs.Value) && !_banners.Waiting(i) && _banners.RetryIn(i, now) == 0)
+                    needed |= enabled & (1 << i);
+            }
+            // Observe coverage during the gap too. Otherwise a short-lived aura can
+            // come and go between casts without acknowledging the previous banner.
+            if (!showStatus && (needed == 0 || !_banners.GapElapsed(now))) return;
             var state = GameController.IngameState;
             var ui = state?.IngameUi;
             if (ui == null || GameController.Game.IsEscapeState || state.FocusedInputElement != null ||
@@ -202,33 +233,24 @@ public partial class Follower
                 _nextForcedInputReleaseAt != DateTime.MinValue || Mouse.LeftAlreadyDown())
             { _bannerStatus = "UI or interaction"; return; }
 
-            int enabled = EnabledBanners(cfg);
-            if (enabled == 0) { _bannerStatus = "No banners selected"; return; }
-            if (!ReadBannerAuras(target, _leaderAuras) || !ReadBannerAuras(me, _ownAuras))
+            if (!ReadBannerAuras(me, _ownAuras))
             { _bannerStatus = "Waiting for buffs / grace period"; return; }
-            int needed = 0, invalid = 0, equipped = 0, ready = 0;
-            for (int i = 0; i < BannerRotation.Count; i++)
-            {
-                _banners.Observe(i, _leaderAuras[i], now);
-                if (_leaderAuras[i].Due(cfg.RefreshMs.Value) && !_banners.Waiting(i) && _banners.RetryIn(i, now) == 0)
-                    needed |= enabled & (1 << i);
-            }
-            bool showStatus = cfg.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value;
-            if (needed != 0 || showStatus)
-                ready = ReadBannerBar(cfg, enabled, _bannerKeys, _bannerGlory, out equipped, out invalid) & needed;
+            ready = ReadBannerBar(cfg, enabled, _bannerKeys, _bannerGlory, out equipped, out invalid) & needed;
             int cast = _banners.Choose(now, _leaderAuras, ready, cfg.RefreshMs.Value);
-            if (cast >= 0 && !_movementKeyDownByPlugin && _heldSprintKey == Keys.None &&
+            if (needed != 0 && ready == 0) _nextBannerCheck = now + 48;
+            // Movement and sprint have independent bindings and may stay held for seconds.
+            // Never release either to cast, or send a banner on a held movement binding.
+            if (cast >= 0 && BannerBindings.CanPress(_bannerKeys[cast],
+                _movementKeyDownByPlugin ? _heldMoveKey : Keys.None, _heldSprintKey) &&
                 !Input.IsKeyDown(Keys.ControlKey) && !Input.IsKeyDown(Keys.ShiftKey) &&
                 !Input.IsKeyDown(Keys.Menu) && !Input.IsKeyDown(_bannerKeys[cast]) &&
                 GameController.Window.IsForeground() && !GameController.IsLoading)
             {
                 if (InputHelper.SendInputPress(new HotkeyNodeValue(_bannerKeys[cast])))
                 {
-                    _banners.Pressed(cast, now, cfg.GapMs.Value);
-                    var resume = DateTime.Now.AddMilliseconds(65);
-                    if (resume > _nextMovementKeyTapAt) _nextMovementKeyTapAt = resume;
+                    _banners.Pressed(cast, Environment.TickCount64, cfg.GapMs.Value);
                 }
-                else { _bannerStatus = "Input rejected"; _nextBannerCheck = now + 300; return; }
+                else { _bannerStatus = "Input rejected"; _nextBannerCheck = now + 100; return; }
             }
 
             if (showStatus)
@@ -238,12 +260,12 @@ public partial class Follower
                     int bit = 1 << i;
                     if ((enabled & bit) == 0) return "off";
                     if ((invalid & bit) != 0) return _bannerKeys[i] == Keys.None ? "check binding" : $"{_bannerKeys[i]} blocked";
-                    if (_banners.Waiting(i)) return "sent";
+                    if (_banners.Waiting(i)) return _ownAuras[i].Present && !_leaderAuras[i].Present ? "self only" : "sent";
                     if (cfg.CheckGlory.Value && _bannerGlory[i].Insufficient && !_leaderAuras[i].Present)
                         return "charging";
                     if (_leaderAuras[i].Present)
                         return float.IsFinite(_leaderAuras[i].Seconds) ? $"{_leaderAuras[i].Seconds:0.0}s" : "active";
-                    if (_banners.RetryIn(i, now) > 0) return _ownAuras[i].Present ? "self only" : "retry";
+                    if (!_banners.GapElapsed(now)) return "queued";
                     if ((equipped & bit) == 0) return "not on bar";
                     return (ready & bit) == 0 ? "not ready" : "ready";
                 }
