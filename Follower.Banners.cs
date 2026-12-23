@@ -22,6 +22,7 @@ public partial class Follower
     private void ResetBanners()
     {
         _banners.Reset();
+        ResetBannerParty();
         _nextBannerCheck = _lastBannerStatusAt = 0;
         _bannerStatus = "Waiting for leader";
     }
@@ -194,6 +195,7 @@ public partial class Follower
         try
         {
             _lastBannerStatusAt = now;
+            _partyStatusAt = 0;
             var target = _followTarget;
             var me = GameController.Player;
             var area = GameController.Area?.CurrentArea;
@@ -210,13 +212,15 @@ public partial class Follower
             if (enabled == 0) { _bannerStatus = "No banners selected"; return; }
             bool showStatus = cfg.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value;
 
-            if (!ReadBannerAuras(target, _leaderAuras))
+            if (!ReadBannerAuras(target, _leaderAuras) || !ReadBannerAuras(me, _ownAuras))
             { _bannerStatus = "Waiting for buffs / grace period"; return; }
+            CollectPartyAuras(cfg, me, player, now);
+            _partyStatusAt = now;
             int needed = 0, invalid = 0, equipped = 0, ready = 0;
             for (int i = 0; i < BannerRotation.Count; i++)
             {
-                _banners.Observe(i, _leaderAuras[i], now);
-                if (_leaderAuras[i].Due(cfg.RefreshMs.Value) && !_banners.Waiting(i) && _banners.RetryIn(i, now) == 0)
+                _banners.Observe(i, _coverage.Auras[i], now, _coverage.Ranks[i]);
+                if (_coverage.Auras[i].Due(cfg.RefreshMs.Value) && !_banners.Waiting(i) && _banners.RetryIn(i, now) == 0)
                     needed |= enabled & (1 << i);
             }
             // Observe coverage during the gap too. Otherwise a short-lived aura can
@@ -233,10 +237,8 @@ public partial class Follower
                 _nextForcedInputReleaseAt != DateTime.MinValue || Mouse.LeftAlreadyDown())
             { _bannerStatus = "UI or interaction"; return; }
 
-            if (!ReadBannerAuras(me, _ownAuras))
-            { _bannerStatus = "Waiting for buffs / grace period"; return; }
             ready = ReadBannerBar(cfg, enabled, _bannerKeys, _bannerGlory, out equipped, out invalid) & needed;
-            int cast = _banners.Choose(now, _leaderAuras, ready, cfg.RefreshMs.Value);
+            int cast = _banners.Choose(now, _coverage.Auras, ready, cfg.RefreshMs.Value, _coverage.Ranks);
             if (needed != 0 && ready == 0) _nextBannerCheck = now + 48;
             // Movement and sprint have independent bindings and may stay held for seconds.
             // Never release either to cast, or send a banner on a held movement binding.
@@ -248,7 +250,7 @@ public partial class Follower
             {
                 if (InputHelper.SendInputPress(new HotkeyNodeValue(_bannerKeys[cast])))
                 {
-                    _banners.Pressed(cast, Environment.TickCount64, cfg.GapMs.Value);
+                    _banners.Pressed(cast, Environment.TickCount64, cfg.GapMs.Value, _coverage.Ranks[cast]);
                 }
                 else { _bannerStatus = "Input rejected"; _nextBannerCheck = now + 100; return; }
             }
@@ -260,6 +262,7 @@ public partial class Follower
                     int bit = 1 << i;
                     if ((enabled & bit) == 0) return "off";
                     if ((invalid & bit) != 0) return _bannerKeys[i] == Keys.None ? "check binding" : $"{_bannerKeys[i]} blocked";
+                    if (_leaderAuras[i].Present && _coverage.Ranks[i] != BannerParty.Leader) return "active";
                     if (_banners.Waiting(i)) return _ownAuras[i].Present && !_leaderAuras[i].Present ? "self only" : "sent";
                     if (cfg.CheckGlory.Value && _bannerGlory[i].Insufficient && !_leaderAuras[i].Present)
                         return "charging";

@@ -839,6 +839,15 @@ public class BannerSupportSettings
     [Menu("Enable Banner Support", "Requires Follow enabled and a nearby leader. Disable the Banner group in ReAgent to prevent duplicate casts.")]
     public ToggleNode Enabled { get; set; } = new(false);
 
+    [Menu("Cover caster", "Your character first, then the leader, then the named party members. The caster is detected automatically.")]
+    public ToggleNode CoverCaster { get; set; } = new(true);
+
+    [Menu("Party member names", "Extra character names separated by commas. The leader comes from General. Leave empty to skip extra members.")]
+    public TextNode PartyNames { get; set; } = new("");
+
+    [Menu("Maximum distance to extra members", "World units from the caster. Keep this within your banner radius to avoid wasting Glory.")]
+    public RangeNode<int> PartyDistance { get; set; } = new(350, 100, 1200);
+
     [Menu("Auto keys from skill bar", "Read the current keyboard bindings. Turn off to use the three manual keys. Use single keys without modifiers.")]
     public ToggleNode AutoKeys { get; set; } = new(true);
 

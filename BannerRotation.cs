@@ -27,10 +27,10 @@ internal sealed class BannerRotation
     internal const int Count = 3;
     private struct Slot
     {
-        internal long RetryAt, MissingSince;
+        internal long RetryAt, MissingSince, SentAt;
         internal float PreviousSeconds;
         internal bool Pending, WasPresent;
-        internal int Misses;
+        internal int Misses, SentRank;
     }
 
     private readonly Slot[] _slots = new Slot[Count];
@@ -54,9 +54,12 @@ internal sealed class BannerRotation
     internal long RetryIn(int index, long now) => Math.Max(0, _slots[index].RetryAt - now);
     internal bool GapElapsed(long now) => now >= _nextCast;
 
-    internal void Observe(int index, BannerAura aura, long now)
+    internal void Observe(int index, BannerAura aura, long now, int rank = BannerParty.Leader)
     {
         ref var slot = ref _slots[index];
+        // A lower priority request must never keep the caster or leader on its longer retry.
+        if (slot.Pending && rank < slot.SentRank)
+            slot.RetryAt = Math.Min(slot.RetryAt, slot.SentAt + 500);
         if (aura.Present) slot.MissingSince = 0;
         else if (slot.MissingSince == 0)
         {
@@ -80,11 +83,14 @@ internal sealed class BannerRotation
         slot.PreviousSeconds = aura.Seconds;
     }
 
-    internal int Choose(long now, ReadOnlySpan<BannerAura> leader, int readyMask, int refreshMs)
+    internal int Choose(long now, ReadOnlySpan<BannerAura> leader, int readyMask, int refreshMs,
+        ReadOnlySpan<int> ranks = default)
     {
         if (now < _nextCast) return -1;
         int choice = -1;
         float best = float.PositiveInfinity;
+        int bestRank = int.MaxValue;
+        int confirmingRank = int.MaxValue;
         for (int step = 0; step < Count; ++step)
         {
             int i = (_cursor + step) % Count;
@@ -92,23 +98,31 @@ internal sealed class BannerRotation
             if ((readyMask & (1 << i)) == 0 || slot.Pending || now < slot.RetryAt) continue;
             var aura = leader[i];
             if (!aura.Due(refreshMs)) continue;
+            int rank = ranks.IsEmpty ? BannerParty.Leader : ranks[i];
             // Do not spend a full charge on one lost frame of the leader's buff list.
-            if (!aura.Present && (slot.MissingSince == 0 || now - slot.MissingSince < 24)) continue;
+            if (!aura.Present && (slot.MissingSince == 0 || now - slot.MissingSince < 24))
+            {
+                confirmingRank = Math.Min(confirmingRank, rank);
+                continue;
+            }
             float priority = aura.Present ? aura.Seconds : 0;
-            if (priority >= best) continue;
+            if (rank > bestRank || (rank == bestRank && priority >= best)) continue;
             choice = i;
             best = priority;
+            bestRank = rank;
         }
-        return choice;
+        return bestRank > confirmingRank ? -1 : choice;
     }
 
-    internal void Pressed(int index, long now, int gapMs)
+    internal void Pressed(int index, long now, int gapMs, int rank = BannerParty.Leader)
     {
         ref var slot = ref _slots[index];
         slot.Pending = true;
+        slot.SentAt = now;
+        slot.SentRank = rank;
         // Wait for this banner's cast and server acknowledgement independently.
         // Different banners can still use the configured short gap.
-        slot.RetryAt = now + 500 + slot.Misses * 100;
+        slot.RetryAt = now + (rank == BannerParty.Member ? 2000 : 500 + slot.Misses * 100);
         _nextCast = now + Math.Max(100, gapMs);
         _cursor = (index + 1) % Count;
     }

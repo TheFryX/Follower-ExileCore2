@@ -1553,6 +1553,7 @@ private Random random = new Random();
             if (showBanner)
                 DrawLine("Banners (leader) | " + (Environment.TickCount64 - _lastBannerStatusAt > 400
                     ? "Waiting for follow / leader" : _bannerStatus));
+            if (showBanner) DrawPartyCoverage(banner, DrawLine);
             if (!showDebug) return;
             DrawLine($"Follower mode: {_runtimeMode}");
             if (!string.IsNullOrWhiteSpace(_runtimeDetail)) DrawLine($"Detail: {_runtimeDetail}");
