@@ -1,0 +1,125 @@
+using System;
+
+namespace Follower;
+
+// Index order is shared with the settings and the three keys on the skill bar.
+internal enum Banner { War, Defiance, Dread }
+
+internal struct BannerAura
+{
+    internal bool Present;
+    internal float Seconds;
+
+    // Duplicate sources overlap. An untimed aura must not be interpreted as expiring.
+    internal void Observe(float time, float maximum)
+    {
+        Present = true;
+        Seconds = float.IsFinite(time) && time > 0 && time < 86400 &&
+            (maximum <= 0 || time <= maximum + 0.25f)
+            ? Math.Max(Seconds, time) : float.PositiveInfinity;
+    }
+
+    internal bool Due(int refreshMs) => !Present || (refreshMs > 0 && Seconds * 1000 <= refreshMs);
+}
+
+internal sealed class BannerRotation
+{
+    internal const int Count = 3;
+    private struct Slot
+    {
+        internal long RetryAt, SentAt, MissingSince;
+        internal float PreviousSeconds;
+        internal bool Pending, WasPresent;
+        internal int Misses;
+    }
+
+    private readonly Slot[] _slots = new Slot[Count];
+    private long _nextCast, _leader;
+    private int _cursor;
+
+    internal void Reset()
+    {
+        Array.Clear(_slots);
+        _nextCast = _leader = _cursor = 0;
+    }
+
+    internal void Track(long id)
+    {
+        if (_leader == id) return;
+        Reset();
+        _leader = id;
+    }
+
+    internal bool Waiting(int index) => _slots[index].Pending;
+    internal long RetryIn(int index, long now) => Math.Max(0, _slots[index].RetryAt - now);
+
+    internal void Observe(int index, BannerAura aura, long now)
+    {
+        ref var slot = ref _slots[index];
+        if (aura.Present) slot.MissingSince = 0;
+        else if (slot.MissingSince == 0) slot.MissingSince = now;
+        if (aura.Present && (!slot.WasPresent || aura.Seconds > slot.PreviousSeconds + .25f))
+        {
+            slot.Pending = false;
+            slot.Misses = 0;
+        }
+        else if (slot.Pending && now - slot.SentAt >= 900)
+        {
+            slot.Pending = false;
+            slot.Misses = Math.Min(4, slot.Misses + 1);
+            // Give the server time to report the aura. Back off independently if out
+            // of range or a skill is unavailable despite the client's ready flag.
+            slot.RetryAt = slot.SentAt + (slot.Misses switch { 1 => 950, 2 => 1600, 3 => 3000, _ => 5000 });
+        }
+        slot.WasPresent = aura.Present;
+        slot.PreviousSeconds = aura.Seconds;
+    }
+
+    internal int Choose(long now, ReadOnlySpan<BannerAura> leader, int readyMask, int refreshMs)
+    {
+        if (now < _nextCast) return -1;
+        int choice = -1;
+        float best = float.PositiveInfinity;
+        for (int step = 0; step < Count; ++step)
+        {
+            int i = (_cursor + step) % Count;
+            ref var slot = ref _slots[i];
+            if ((readyMask & (1 << i)) == 0 || slot.Pending || now < slot.RetryAt) continue;
+            var aura = leader[i];
+            if (!aura.Due(refreshMs)) continue;
+            // Do not spend a full charge on one lost frame of the leader's buff list.
+            if (!aura.Present && (slot.MissingSince == 0 || now - slot.MissingSince < 65)) continue;
+            float priority = aura.Present ? aura.Seconds : 0;
+            if (priority >= best) continue;
+            choice = i;
+            best = priority;
+        }
+        return choice;
+    }
+
+    internal void Pressed(int index, long now, int gapMs)
+    {
+        ref var slot = ref _slots[index];
+        slot.Pending = true;
+        slot.SentAt = now;
+        slot.RetryAt = now + 900;
+        _nextCast = now + Math.Max(100, gapMs);
+        _cursor = (index + 1) % Count;
+    }
+
+    internal static int AuraId(string name) => name switch
+    {
+        "bloodstained_banner_buff_aura" => (int)Banner.War,
+        "armour_evasion_banner_buff_aura" => (int)Banner.Defiance,
+        "puresteel_banner_buff_aura" => (int)Banner.Dread,
+        _ => -1
+    };
+
+    internal static int SkillId(string id) => id switch
+    {
+        "WarBannerPlayer" or "war_banner" or "War Banner" => (int)Banner.War,
+        "DefianceBannerPlayer" or "defiance_banner" or "Defiance Banner" => (int)Banner.Defiance,
+        "DreadBannerPlayer" or "dread_banner" or "Dread Banner" => (int)Banner.Dread,
+        _ => -1
+    };
+}

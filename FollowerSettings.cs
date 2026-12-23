@@ -21,6 +21,10 @@ public class FollowerSettings : ISettings
     [Submenu(CollapsedByDefault = true)]
     public NavigationSettings Navigation { get; set; } = new NavigationSettings();
 
+    [Menu("Buffs Follower")]
+    [Submenu(CollapsedByDefault = true)]
+    public FollowerBuffSettings BuffsFollower { get; set; } = new();
+
     [Menu("TP / Trade")]
     [Submenu(CollapsedByDefault = true)]
     public TpTradeSettings TpTrade { get; set; } = new TpTradeSettings();
@@ -819,4 +823,52 @@ public class DebugSettings
 
     [Menu("Runtime overlay Y")]
     public RangeNode<int> RuntimeOverlayY { get; set; } = new RangeNode<int>(120, 0, 2500);
+}
+
+[Submenu(CollapsedByDefault = true)]
+public class FollowerBuffSettings
+{
+    [Menu("Banner - Support")]
+    [Submenu(CollapsedByDefault = true)]
+    public BannerSupportSettings Banners { get; set; } = new();
+}
+
+[Submenu(CollapsedByDefault = true)]
+public class BannerSupportSettings
+{
+    [Menu("Enable Banner Support", "Requires Follow enabled and a nearby leader. Disable the Banner group in ReAgent to prevent duplicate casts.")]
+    public ToggleNode Enabled { get; set; } = new(false);
+
+    [Menu("Auto keys from skill bar", "Read the current keyboard bindings. Turn off to use the three manual keys. Use single keys without modifiers.")]
+    public ToggleNode AutoKeys { get; set; } = new(true);
+
+    [Menu("War Banner")]
+    public ToggleNode War { get; set; } = new(true);
+    [Menu("War Banner manual key", "Match the skill bar. Use a separate keyboard key for each banner.")]
+    public HotkeyNodeV2 WarKey { get; set; } = new(Keys.R) { AllowControllerKeys = false };
+
+    [Menu("Defiance Banner")]
+    public ToggleNode Defiance { get; set; } = new(true);
+    [Menu("Defiance Banner manual key")]
+    public HotkeyNodeV2 DefianceKey { get; set; } = new(Keys.E) { AllowControllerKeys = false };
+
+    [Menu("Dread Banner")]
+    public ToggleNode Dread { get; set; } = new(true);
+    [Menu("Dread Banner manual key")]
+    public HotkeyNodeV2 DreadKey { get; set; } = new(Keys.T) { AllowControllerKeys = false };
+
+    [Menu("Check Glory before casting", "Wait for the skill cost when Core reports a valid Glory amount. Missing readings keep the normal aura and cooldown checks.")]
+    public ToggleNode CheckGlory { get; set; } = new(false);
+
+    [Menu("Maximum distance to leader", "World units. Move closer before spending Glory. Adjust for your aura radius.")]
+    public RangeNode<int> MaxDistance { get; set; } = new(420, 100, 1200);
+
+    [Menu("Refresh before expiry (ms)", "Only when the leader has a finite aura timer. Zero waits for the aura to disappear.")]
+    public RangeNode<int> RefreshMs { get; set; } = new(1500, 0, 3000);
+
+    [Menu("Gap between banners (ms)", "Minimum delay between different banners. No blocking waits.")]
+    public RangeNode<int> GapMs { get; set; } = new(500, 150, 1000);
+
+    [Menu("Show banner status", "Display leader coverage, current / maximum Glory and reasons for waiting. Independent of the diagnostics overlay.")]
+    public ToggleNode ShowStatus { get; set; } = new(false);
 }

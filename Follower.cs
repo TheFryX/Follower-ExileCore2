@@ -166,6 +166,7 @@ private Random random = new Random();
     public override void DrawSettings()
     {
         base.DrawSettings();
+        DrawBannerBindings();
         DrawTradeDumpIgnoredCellsSettings();
 
         // DrawSettings can be opened before the plugin has been initialized/enabled.
@@ -1077,6 +1078,10 @@ private Random random = new Random();
                 }
             }
 
+            if (!portalActive && _followTarget != null &&
+                (_tasks.Count == 0 || _tasks[0].Type == TaskNode.TaskNodeType.Movement))
+                TickBanners(playerPosition, leaderPosition);
+
             if (portalActive || _followTarget == null)
             {
                 if (_navLeader != 0) ResetMovement();
@@ -1529,7 +1534,11 @@ private Random random = new Random();
     {
         try
         {
-            if (!(Settings.Debug.ShowRuntimeOverlay?.Value ?? false))
+            var banner = Settings.BuffsFollower?.Banners;
+            bool showBanner = banner?.Enabled.Value == true &&
+                (banner.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value);
+            bool showDebug = Settings.Debug.ShowRuntimeOverlay.Value;
+            if (!showBanner && !showDebug)
                 return;
 
             var x = Settings.Debug.RuntimeOverlayX.Value;
@@ -1541,6 +1550,10 @@ private Random random = new Random();
                 line++;
             }
 
+            if (showBanner)
+                DrawLine("Banners (leader) | " + (Environment.TickCount64 - _lastBannerStatusAt > 400
+                    ? "Waiting for follow / leader" : _bannerStatus));
+            if (!showDebug) return;
             DrawLine($"Follower mode: {_runtimeMode}");
             if (!string.IsNullOrWhiteSpace(_runtimeDetail)) DrawLine($"Detail: {_runtimeDetail}");
             if (!string.IsNullOrWhiteSpace(_runtimeTarget)) DrawLine($"Target: {_runtimeTarget}");

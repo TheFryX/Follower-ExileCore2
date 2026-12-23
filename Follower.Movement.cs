@@ -68,6 +68,7 @@ public partial class Follower
         if (area)
         {
             EndRevive();
+            ResetBanners();
             Array.Clear(_reviveSkips);
             _lastReviveUiCount = -1;
             _nextReviveScan = 0;
