@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Numerics;
 
 namespace Follower;
@@ -23,9 +25,116 @@ internal sealed class GridPathfinder
         (1,1,14), (1,-1,14), (-1,1,14), (-1,-1,14)
     };
     private readonly PriorityQueue<GridPoint, long> _open = new();
-    private readonly Dictionary<GridPoint, (GridPoint From, int Cost)> _nodes = new();
-    private readonly HashSet<GridPoint> _closed = new();
-    private readonly List<GridPoint> _path = new();
+    // Keep search state in small reusable tiles. No full-map arrays, per-cell
+    // dictionary growth or clearing hundreds of thousands of cells on reset.
+    private struct Node
+    {
+        public GridPoint From;
+        public int Cost;
+        public bool Seen, Closed;
+    }
+    private const int Shift = 5, Side = 1 << Shift, Mask = Side - 1;
+    private readonly Dictionary<GridPoint, Node[]> _tiles = new();
+    private readonly List<Node[]> _pool = new();
+    private GridPoint _tileKey;
+    private Node[] _tile;
+    private int _visited;
+    private bool _tracing;
+    private GridPoint _trace;
+    private int _reverse;
+
+    private ref Node At(GridPoint p)
+    {
+        var key = new GridPoint(p.X >> Shift, p.Y >> Shift);
+        if (_tile == null || key != _tileKey)
+        {
+            if (!_tiles.TryGetValue(key, out _tile))
+            {
+                if (_tiles.Count == _pool.Count)
+                {
+                    _tile = new Node[Side * Side];
+                    _pool.Add(_tile);
+                }
+                else
+                {
+                    _tile = _pool[_tiles.Count];
+                    Array.Clear(_tile);
+                }
+                _tiles.Add(key, _tile);
+            }
+            _tileKey = key;
+        }
+        return ref _tile[((p.Y & Mask) << Shift) | (p.X & Mask)];
+    }
+    private List<GridPoint> _path = new();
+    // Only the plugin's front grid delegates searches. The solver owns its
+    // frontier and tiles exclusively until the task completes. No Core calls,
+    // input, drawing or continuation on the overlay thread from the worker.
+    internal bool BackgroundSearch { get; init; }
+    private GridPathfinder _solver;
+    private Task _job;
+    private bool _submitted;
+    private volatile bool _cancelled;
+
+    private void Solve()
+    {
+        try
+        {
+            while (!_cancelled && State == SearchState.Searching)
+            {
+                Advance(4096, 1800);
+                if (!_cancelled && State == SearchState.Searching) Thread.Yield();
+            }
+        }
+        catch (IndexOutOfRangeException)
+        {
+            // A terrain row may have been replaced during an area change.
+            State = SearchState.Failed;
+        }
+    }
+
+    private void AdvanceBackground(int budget, int microseconds)
+    {
+        // Never wait on the render thread, including when retiring an old job.
+        if (_job != null && !_job.IsCompleted) return;
+        if (_job?.IsFaulted == true)
+        {
+            _ = _job.Exception;
+            _solver = null;
+            _job = null;
+            if (_submitted)
+            {
+                _submitted = false;
+                State = SearchState.Failed;
+                return;
+            }
+        }
+        _job = null;
+        _solver ??= new GridPathfinder();
+        if (!_submitted)
+        {
+            _solver._cancelled = false;
+            _solver._terrain = _terrain;
+            _solver._blocked = _blocked;
+            _solver.Begin(_start, Goal, _limit, _weight == 15);
+            // Resolve nearby obstacles immediately. Only hand off longer work.
+            _solver.Advance(Math.Min(224, budget), Math.Min(260, microseconds));
+            _visited = _solver.Visited;
+            if (_solver.State == SearchState.Searching)
+            {
+                _hasLead = _solver.TryLead(_start, out _lead);
+                _triedLead = true;
+                _submitted = true;
+                _job = Task.Run(_solver.Solve);
+                return;
+            }
+        }
+        _submitted = false;
+        _visited = _solver.Visited;
+        if (_solver.State == SearchState.Found)
+            (_path, _solver._path) = (_solver._path, _path);
+        State = _solver.State;
+    }
     private int[][] _terrain, _raw;
     private float[][] _heights;
     private int _limit, _weight;
@@ -37,8 +146,15 @@ internal sealed class GridPathfinder
     public GridPoint Goal { get; private set; }
     public SearchState State { get; private set; }
     public bool Uses(int[][] cells) => ReferenceEquals(cells, _terrain);
+    public float[][] Heights => _heights;
+    public bool SetHeights(float[][] heights)
+    {
+        if (heights == null || heights.Length == 0) return false;
+        _heights = heights;
+        return true;
+    }
     public bool Ready => _terrain is { Length: > 0 };
-    public int Visited => _closed.Count;
+    public int Visited => _visited;
     public IReadOnlyList<GridPoint> Path => _path;
     public int NextIndex => _index;
 
@@ -47,16 +163,29 @@ internal sealed class GridPathfinder
         Reset();
         _blocked = null;
         _terrain = terrain;
+        if (terrain == null)
+        {
+            // A cancelled job keeps its own reference only until it returns.
+            _solver = null;
+        }
         _raw = ReferenceEquals(raw, terrain) ? null : raw;
         _heights = heights;
     }
 
     public void Reset()
     {
+        if (_submitted)
+        {
+            _solver._cancelled = true;
+            _submitted = false;
+        }
         _path.Clear();
         _open.Clear();
-        _closed.Clear();
-        _nodes.Clear();
+        _tiles.Clear();
+        _tile = null;
+        _visited = 0;
+        _tracing = false;
+        _reverse = -1;
         _index = _lastReach = 0;
         _hasLead = _triedLead = false;
         State = SearchState.Idle;
@@ -177,7 +306,8 @@ internal sealed class GridPathfinder
         Goal = goal;
         _limit = limit;
         if (!Walkable(start) || !Walkable(goal)) { State = SearchState.Failed; return; }
-        _nodes[start] = (start, 0);
+        if (BackgroundSearch) { State = SearchState.Searching; return; }
+        At(start) = new Node { From = start, Seen = true };
         _open.Enqueue(start, 0);
         State = SearchState.Searching;
     }
@@ -187,37 +317,62 @@ internal sealed class GridPathfinder
     public void Advance(int budget, int microseconds)
     {
         if (State != SearchState.Searching) return;
+        if (BackgroundSearch)
+        {
+            AdvanceBackground(budget, microseconds);
+            return;
+        }
         var until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * microseconds / 1000000;
         for (int i = 0; i < budget; i++)
         {
             if (i > 0 && (i & 31) == 0 && Stopwatch.GetTimestamp() >= until) return;
-            if (_closed.Count >= _limit || !_open.TryDequeue(out var here, out _))
+            // Reconstruct unusually long corridors within the same slice budget.
+            if (_tracing)
+            {
+                if (_reverse < 0)
+                {
+                    _path.Add(_trace);
+                    if (_trace == _start) _reverse = 0;
+                    else _trace = At(_trace).From;
+                }
+                else if (_reverse < _path.Count / 2)
+                {
+                    int right = _path.Count - 1 - _reverse;
+                    (_path[_reverse], _path[right]) = (_path[right], _path[_reverse]);
+                    _reverse++;
+                }
+                else
+                {
+                    _tracing = false;
+                    State = SearchState.Found;
+                    return;
+                }
+                continue;
+            }
+            if (_visited >= _limit || !_open.TryDequeue(out var here, out _))
             {
                 State = SearchState.Failed;
                 return;
             }
-            if (!_closed.Add(here)) continue;
+            ref var node = ref At(here);
+            if (node.Closed) continue;
+            node.Closed = true;
+            _visited++;
             if (here == Goal)
             {
-                for (;;)
-                {
-                    _path.Add(here);
-                    var parent = _nodes[here].From;
-                    if (parent == here) break;
-                    here = parent;
-                }
-                _path.Reverse();
-                State = SearchState.Found;
-                return;
+                _trace = here;
+                _tracing = true;
+                continue;
             }
-            int baseCost = _nodes[here].Cost;
+            int baseCost = node.Cost;
             foreach (var n in Neighbours)
             {
                 var next = new GridPoint(here.X + n.X, here.Y + n.Y);
-                if (!CanStep(here, next) || _closed.Contains(next)) continue;
+                if (!CanStep(here, next)) continue;
+                ref var dest = ref At(next);
                 int cost = baseCost + n.Cost;
-                if (_nodes.TryGetValue(next, out var old) && old.Cost <= cost) continue;
-                _nodes[next] = (here, cost);
+                if (dest.Closed || (dest.Seen && dest.Cost <= cost)) continue;
+                dest = new Node { From = here, Cost = cost, Seen = true };
                 // Break equal f scores toward the goal without changing the A* cost.
                 int h = Estimate(next, Goal);
                 _open.Enqueue(next, (((long)cost * 10 + (long)h * _weight) << 32) + h);
@@ -233,7 +388,7 @@ internal sealed class GridPathfinder
         point = player;
         if (State != SearchState.Searching || player.Distance(_start) > 40)
             return false;
-        if (!_triedLead && _closed.Count >= 24)
+        if (!_triedLead && !_tracing && _visited >= 24)
         {
             if (!_open.TryPeek(out var candidate, out _) || candidate.Distance(_start) < 7) return false;
             _triedLead = true;
@@ -248,7 +403,7 @@ internal sealed class GridPathfinder
                     _hasLead = true;
                     break;
                 }
-                candidate = _nodes[candidate].From;
+                candidate = At(candidate).From;
             }
         }
         if (!_hasLead) return false;
@@ -264,8 +419,27 @@ internal sealed class GridPathfinder
         return true;
     }
 
+    // A one-cell corner often projects directly under the character.
+    // Aim farther along the same side only if we can also rejoin the path
+    // beyond the obstacle. Keep the real route index for the next sample.
+    private GridPoint ExtendCorner(GridPoint player, GridPoint corner, int index)
+    {
+        int dx = corner.X - player.X, dy = corner.Y - player.Y;
+        int span = Math.Max(Math.Abs(dx), Math.Abs(dy));
+        if (span == 0 || span >= 9 || index + 2 >= _path.Count) return corner;
+        var rejoin = _path[Math.Min(index + 17, _path.Count - 1)];
+        for (int step = 10; step > span + 1; step -= 2)
+        {
+            var p = new GridPoint(player.X + (int)MathF.Round(dx * step / (float)span),
+                                  player.Y + (int)MathF.Round(dy * step / (float)span));
+            if (p.Distance(rejoin) > 20 || !Clear(player, p) || !Clear(p, rejoin)) continue;
+            return p;
+        }
+        return corner;
+    }
+
     // Smooth only the next section instead of raycasting an entire long route.
-    public bool Next(GridPoint player, out GridPoint target, int reach = 425)
+    public bool Next(GridPoint player, out GridPoint target, int reach = 425, bool extend = false)
     {
         target = player;
         if (State != SearchState.Found) return false;
@@ -274,7 +448,7 @@ internal sealed class GridPathfinder
         // Recheck clearance because terrain can change in place.
         if (_lastReach == reach && _lastFrom == player && Clear(player, _path[_index]))
         {
-            target = _path[_index];
+            target = extend ? ExtendCorner(player, _path[_index], _index) : _path[_index];
             return true;
         }
 
@@ -292,7 +466,7 @@ internal sealed class GridPathfinder
             _index = i;
             _lastFrom = player;
             _lastReach = reach;
-            target = point;
+            target = extend ? ExtendCorner(player, point, i) : point;
             return true;
         }
         _lastReach = 0;

@@ -1002,7 +1002,11 @@ private Random random = new Random();
             }
             finally { _spikeProfiler?.End("Option.PauseWhenInventoryOpen", __inventoryProfileStart); }
 
-            if (Settings.General.ReviveAllies.Value && TryStartRevive()) return;
+            if (Settings.General.ReviveAllies.Value)
+            {
+                using var reviveProfile = ProfileScope("Follower.Revive.Scan");
+                if (TryStartRevive()) return;
+            }
             if (!DecisionDue()) return;
             var nav = Settings.Navigation;
             var __leaderLookupProfileStart = ProfileBegin("Follower.Target.GetFollowingTarget");
@@ -1554,7 +1558,7 @@ private Random random = new Random();
             long now = Environment.TickCount64;
             if (!Settings.Navigation.Classic.Value)
             {
-                DrawLine($"Decision gap {_decisionGap} ms | Last A* step {_stepMs:F2} ms | {_nav.Grid.State} · {_nav.Grid.Visited} nodes");
+                DrawLine($"Decision gap {_decisionGap} ms | A* {_stepMs:F2} ms | Last terrain {_terrainMs:F1} ms | {_nav.Grid.State} · {_nav.Grid.Visited} nodes");
                 DrawLine($"Aim {_aimDistance:0}/{Settings.Navigation.CursorReach.Value} world | Last input gap {_inputGap} ms");
                 DrawLine($"Sprint {(_sprint.Held ? "held" : "off")} | cooldown {_sprint.Cooldown(now)} ms | turns {(_nav.RoundingCorner(now) ? "active" : "off")}");
                 if (_lastRecovery > 0) DrawLine($"Recovery {_recoveryReason} · {(now - _lastRecovery) / 1000.0:F1}s ago");

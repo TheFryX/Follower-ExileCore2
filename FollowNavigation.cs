@@ -9,7 +9,9 @@ internal readonly record struct MovePlan(Vector3 Target, string Status, bool Mov
 
 internal sealed class FollowNavigation
 {
-    internal readonly GridPathfinder Grid = new();
+    internal readonly GridPathfinder Grid;
+    internal FollowNavigation(bool backgroundSearch = false) =>
+        Grid = new GridPathfinder { BackgroundSearch = backgroundSearch };
     private readonly List<Vector3> _trail = new(80);
     // Keep a short record of actual turns, even when Hard Lock is inside its radius.
     private readonly List<Vector3> _turns = new(48);
@@ -25,6 +27,10 @@ internal sealed class FollowNavigation
     private Vector3 _detour;
     private Vector2 _lastHeading;
     private long _turnUntil;
+    private long _nextBypass, _pinnedAt;
+    private Vector3 _pinOrigin, _detourGoal;
+    private bool _otherSide, _detourForApproach;
+    private int _expensiveFailures;
     private long _detourUntil, _avoidUntil, _nextSample;
     private readonly Vector3[] _positions = new Vector3[10];
     private int _samples, _cursor;
@@ -74,7 +80,9 @@ internal sealed class FollowNavigation
         _turns.Clear();
         _sample = _brakeUntil = _refreshAt = _retryAt = _detourUntil = 0;
         _continuing = false;
-        _turnUntil = 0;
+        _turnUntil = _nextBypass = 0;
+        _otherSide = false;
+        _expensiveFailures = 0;
         _lastHeading = default;
         _lastLeaderMotion = _roundCornerUntil = 0;
         _moving = false;
@@ -85,8 +93,8 @@ internal sealed class FollowNavigation
 
     private void ResetProgress(Vector3 player, long now)
     {
-        _progress = player;
-        _movedAt = _progressAt = now;
+        _pinOrigin = _progress = player;
+        _pinnedAt = _movedAt = _progressAt = now;
         _watchTarget = Vector3.Zero;
     }
 
@@ -135,6 +143,31 @@ internal sealed class FollowNavigation
         while (_trail.Count > 0 && Distance(player, _trail[0]) <= 160)
             _trail.RemoveAt(0);
         return _trail.Count > 1 ? _trail[0] : leader;
+    }
+
+    // A small collision can be absent from Core's grid. Prefer a diagonal
+    // step with a clear way back to the intended segment. No random clicks.
+    private bool TryBypass(Vector3 player, GridPoint start, Vector3 target, out Vector3 step)
+    {
+        step = default;
+        var delta = new Vector2(target.X - player.X, target.Y - player.Y);
+        float length = delta.Length();
+        if (length < 25) return false;
+        var forward = delta / length;
+        var side = new Vector2(-forward.Y, forward.X);
+        var rejoin = GridPoint.From(player + new Vector3(forward * Math.Min(210, length), 0));
+        for (int i = 0; i < 6; i++)
+        {
+            float lateral = i < 2 ? 95 : i < 4 ? 72 : 42;
+            float advance = i < 2 ? Math.Min(length * .5f, 60) : 0;
+            float sign = ((i % 2 == 0) != _otherSide) ? 1 : -1;
+            var point = GridPoint.From(player + new Vector3(forward * advance + side * (sign * lateral), 0));
+            if (!Grid.Clear(start, point) || !Grid.Clear(point, rejoin)) continue;
+            step = Grid.World(point, player.Z);
+            _otherSide = sign > 0;
+            return true;
+        }
+        return false;
     }
 
     private MovePlan Stop(Vector3 player, Vector3 leader, long now, string reason)
@@ -271,7 +304,10 @@ internal sealed class FollowNavigation
         bool partial = false;
         if (hasGrid)
         {
-            if (now < _detourUntil && Distance(player, _detour) > 24 && Grid.Clear(start, GridPoint.From(_detour)))
+            if (approach == _detourForApproach && now < _detourUntil && Distance(player, _detour) > 24 &&
+                (leader.X - player.X) * (_detourGoal.X - player.X) +
+                (leader.Y - player.Y) * (_detourGoal.Y - player.Y) >= 0 &&
+                Grid.Clear(start, GridPoint.From(_detour)))
                 return new MovePlan(_detour, "Unstuck step", Move: true);
             _detourUntil = 0;
             if (!Grid.Snap(GridPoint.From(target), 16, out var goal))
@@ -283,6 +319,7 @@ internal sealed class FollowNavigation
             if (goal == end ? visible : Grid.Clear(start, goal))
             {
                 if (Grid.State != SearchState.Idle) Grid.Reset();
+                _expensiveFailures = 0;
                 if (goal != GridPoint.From(target)) target = Grid.World(goal, player.Z);
             }
             else
@@ -305,6 +342,8 @@ internal sealed class FollowNavigation
                         && (_continueTo.X - start.X) * (goal.X - start.X) +
                            (_continueTo.Y - start.Y) * (goal.Y - start.Y) >= 0;
                     _continuationLimit = (int)MathF.Ceiling(reach / GridPoint.Scale);
+                    if (!retry || shift >= 14 || _origin.Distance(start) >= 14)
+                        _expensiveFailures = 0;
                     _origin = start;
                     Grid.Begin(start, goal, s.NodeLimit.Value, movingTarget: true);
                     _refreshAt = now + s.PathRefreshMs.Value;
@@ -315,7 +354,11 @@ internal sealed class FollowNavigation
                     Grid.Advance(budget.Nodes, budget.Micros);
                     if (Grid.State == SearchState.Failed)
                     {
-                        _retryAt = now + Math.Max(250, s.PathRefreshMs.Value);
+                        // Avoid repeatedly exhausting the node budget against the
+                        // same wall. A new target or origin bypasses the delay.
+                        _expensiveFailures = Grid.Visited >= 10000 ? Math.Min(4, _expensiveFailures + 1) : 0;
+                        int delay = Math.Max(250, s.PathRefreshMs.Value);
+                        _retryAt = now + Math.Max(delay, 500 * _expensiveFailures);
                         if (_trail.Count > 1) _trail.RemoveAt(0);
                     }
                 }
@@ -346,13 +389,22 @@ internal sealed class FollowNavigation
                         return new MovePlan(turn, "Leader turn", Move: true);
                     return new MovePlan(player, "No path · retry");
                 }
-                else if (!Grid.Next(start, out next, reach))
+                else if (!Grid.Next(start, out next, reach, extend: hard && !approach))
                 {
                     Grid.Reset();
                     return new MovePlan(player, "A* reacquire");
                 }
                 target = Grid.World(next, player.Z);
                 routed = true;
+                // Do not turn straight back into the rock as soon as the centre
+                // of our grid cell can see the leader. Finish the short side leg.
+                if (!partial && next != Grid.Path[Grid.NextIndex])
+                {
+                    _detourForApproach = false;
+                    _detour = target;
+                    _detourGoal = leader;
+                    _detourUntil = now + 310;
+                }
             }
         }
 
@@ -362,6 +414,12 @@ internal sealed class FollowNavigation
             _progress = player;
             _movedAt = now;
             if (now >= _detourUntil) _stalls = 0;
+        }
+        // Keep small-motion detection independent of the full watchdog threshold.
+        if (Distance(_pinOrigin, player) >= 12)
+        {
+            _pinOrigin = player;
+            _pinnedAt = now;
         }
         if (partial) ResetProgress(player, now);
         if (antiStuck && !partial)
@@ -373,15 +431,23 @@ internal sealed class FollowNavigation
                 _bestDistance = remaining;
                 _progressAt = now;
             }
-            // Try a verified turn early when pinned against a pillar. Leave the
-            // configured timeout in charge of full replans and lateral recovery.
-            if (hard && hasGrid && _stalls == 0 && now - _movedAt >= 420 &&
-                now - _movedAt < s.StuckMs.Value && TryTurn(player, start, out var earlyTurn))
+            // A failed straight move should not wait for the full replan timeout.
+            // Keep the watchdog running so an unreachable target still times out.
+            if (hard && !approach && hasGrid && now >= _nextBypass &&
+                now - _pinnedAt >= 320 && now - _movedAt < s.StuckMs.Value)
             {
-                _detour = earlyTurn;
-                _detourUntil = now + 420;
-                _stalls++;
-                return new MovePlan(earlyTurn, "Leader turn", Move: true);
+                _nextBypass = now + 540;
+                Vector3 bypass = default;
+                bool turn = _stalls == 0 && TryTurn(player, start, out bypass);
+                if (turn || TryBypass(player, start, target, out bypass))
+                {
+                    _detourForApproach = false;
+                    _detour = bypass;
+                    _detourGoal = leader;
+                    _detourUntil = now + (turn ? 420 : 310);
+                    _stalls++;
+                    return new MovePlan(_detour, turn ? "Leader turn" : "Unstuck step", Move: true);
+                }
             }
             bool loop = hasGrid && ReturnedToStart(player, leader, now);
             if (loop || now - Math.Min(_movedAt, _progressAt) >= s.StuckMs.Value)
@@ -391,6 +457,8 @@ internal sealed class FollowNavigation
                 ResetProgress(player, now);
                 _stalls++;
                 _velocity = Vector3.Zero;
+                _detourUntil = 0;
+                _detourForApproach = approach;
                 if (hasGrid && remaining > 85)
                 {
                     var obstacle = GridPoint.From(Vector3.Lerp(player, target, 45 / remaining));
@@ -402,6 +470,7 @@ internal sealed class FollowNavigation
                 }
                 if (hasGrid && _stalls == 1 && TryTurn(player, start, out _detour))
                 {
+                    _detourGoal = leader;
                     _detourUntil = now + 650;
                     return new MovePlan(_detour, "Leader turn", Move: true, Recovery: true);
                 }
@@ -412,11 +481,13 @@ internal sealed class FollowNavigation
                     {
                         var side = new Vector3(-direction.Y, direction.X, 0) / remaining * 65;
                         if ((_stalls & 1) != 0) side = -side;
-                        foreach (var step in new[] { side, -side, -direction * (55 / remaining) })
+                        for (int i = 0; i < 3; i++)
                         {
+                            var step = i == 0 ? side : i == 1 ? -side : -direction * (55 / remaining);
                             var p = GridPoint.From(player + step);
                             if (!Grid.Clear(start, p)) continue;
                             _detour = Grid.World(p, player.Z);
+                            _detourGoal = leader;
                             _detourUntil = now + 450;
                             break;
                         }

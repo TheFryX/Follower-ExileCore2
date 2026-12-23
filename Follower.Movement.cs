@@ -38,7 +38,7 @@ internal sealed class SprintController
 
 public partial class Follower
 {
-    private readonly FollowNavigation _nav = new();
+    private readonly FollowNavigation _nav = new(backgroundSearch: true);
     private readonly SprintController _sprint = new();
     private Keys _heldSprintKey, _heldMoveKey;
     private long _nextDecision, _nextGridRead, _lastDecision, _sprintDeadline;
@@ -77,6 +77,8 @@ public partial class Follower
             _nav.Grid.Load(null, null);
             _missingLeaderUntil = _checkLeaderAt = 0;
             _gridArea = 0;
+            _loadHeights = false;
+            _terrainMs = 0;
             _retryInteractionAt = _lastRecovery = _decisionGap = 0;
             _stepMs = 0;
             _nextGridRead = _nextTerrainRefresh = 0;
@@ -148,25 +150,41 @@ public partial class Follower
     }
 
     private long _nextTerrainRefresh;
+    private double _terrainMs;
+    private bool _loadHeights;
+    private long _nextHeightAttempt;
 
     private void LoadMovementGrid(bool refresh = false)
     {
         long now = Environment.TickCount64;
         if (refresh && (now < _nextTerrainRefresh || _nav.Grid.State == SearchState.Searching)) return;
-        if (!refresh && now < _nextGridRead) return;
+        if (!refresh && now < _nextGridRead && (!_loadHeights || now < _nextHeightAttempt)) return;
+        using var terrainProfile = ProfileScope("Follower.AStar.Terrain");
         if (refresh) _nextTerrainRefresh = now + 5000;
         _nextGridRead = now + 1000;
         try
         {
             var data = GameController.IngameState.Data;
             uint area = data.CurrentAreaHash;
-            if (!refresh && _nav.Grid.Ready && _gridArea == area) return;
+            if (!refresh && _nav.Grid.Ready && _gridArea == area)
+            {
+                if (_loadHeights && now >= _nextHeightAttempt)
+                {
+                    // Heights only affect projection. Fetch them separately from
+                    // the pathfinding layer, on the Core thread, once per area.
+                    _nextHeightAttempt = now + 3000;
+                    using var heightProfile = ProfileScope("Follower.AStar.Heights");
+                    _loadHeights = !_nav.Grid.SetHeights(data.RawTerrainHeightData);
+                }
+                return;
+            }
             if (area != _gridArea)
             {
                 _nav.Reset();
                 _nav.Grid.Load(null, null);
                 _gridArea = area;
             }
+            long terrainStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var raw = data.RawPathfindingData;
             if (raw == null || raw.Length == 0) return;
             // Same triggerable-blockade layer as Radar. Read once per area or
@@ -182,8 +200,13 @@ public partial class Follower
             {
                 SetRuntimeStatus("Terrain", $"Using raw grid ({ex.GetType().Name})");
             }
+            _terrainMs = System.Diagnostics.Stopwatch.GetElapsedTime(terrainStart).TotalMilliseconds;
+            _nextTerrainRefresh = Environment.TickCount64 + 5000;
             if (refresh && _nav.Grid.Uses(cells)) return;
-            _nav.Grid.Load(cells, data.RawTerrainHeightData, raw);
+            var heights = _nav.Grid.Heights;
+            _nav.Grid.Load(cells, heights, raw);
+            _loadHeights = heights == null;
+            _nextHeightAttempt = now + 1;
             if (_startCommandAt != 0 && _firstMoveMs < 0)
                 _gridReadMs += Environment.TickCount64 - now;
         }
@@ -304,8 +327,10 @@ public partial class Follower
         _navLeader = owner;
         LoadMovementGrid();
         long stepStart = System.Diagnostics.Stopwatch.GetTimestamp();
-        var plan = _nav.Step(player, leader, Environment.TickCount64, n,
-            g.IsCloseFollowEnabled.Value, g.AntiStuckWatchdog.Value, g.AntiStuckMinProgressDistance.Value, approach);
+        MovePlan plan;
+        using (ProfileScope("Follower.AStar.Steering"))
+            plan = _nav.Step(player, leader, Environment.TickCount64, n,
+                g.IsCloseFollowEnabled.Value, g.AntiStuckWatchdog.Value, g.AntiStuckMinProgressDistance.Value, approach);
         _stepMs = System.Diagnostics.Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds;
         if (plan.Recovery)
         {
@@ -377,17 +402,20 @@ public partial class Follower
         var n = Settings.Navigation;
         if (n.Classic.Value || !n.ShowRoute.Value || (n.VmMode.Value && n.HideVmGraphics.Value)
             || (_followTarget == null && _navLeader != -1) || _lastTargetPosition == Vector3.Zero) return;
-        var origin = Camera.WorldToScreen(GameController.Player.Pos);
+        using var drawProfile = ProfileScope("Follower.AStar.Draw");
+        var camera = Camera;
+        var origin = camera.WorldToScreen(GameController.Player.Pos);
         if (_steeringTarget != Vector3.Zero)
-            Graphics.DrawLine(origin, Camera.WorldToScreen(_steeringTarget), 2, Color.LimeGreen);
+            Graphics.DrawLine(origin, camera.WorldToScreen(_steeringTarget), 2, Color.LimeGreen);
         var grid = _nav.Grid;
         if (grid.State == SearchState.Found)
         {
             var from = origin;
             int last = Math.Min(grid.Path.Count - 1, grid.NextIndex + 120);
-            for (int i = grid.NextIndex; i <= last; i += 4)
+            // Bound debug projection work even with full graphics on a VM.
+            for (int i = grid.NextIndex; i <= last; i += 8)
             {
-                var to = Camera.WorldToScreen(grid.World(grid.Path[i], _lastTargetPosition.Z));
+                var to = camera.WorldToScreen(grid.World(grid.Path[i], _lastTargetPosition.Z));
                 Graphics.DrawLine(from, to, 1, Color.Gold);
                 from = to;
             }
@@ -395,11 +423,12 @@ public partial class Follower
         if (!n.HardLockFollow.Value || _followTarget == null) return;
         var center = _lastTargetPosition;
         var radius = n.HardLockRadius.Value;
-        var prev = Camera.WorldToScreen(center + Vector3.UnitX * radius);
-        for (int i = 1; i <= 24; i++)
+        var prev = camera.WorldToScreen(center + Vector3.UnitX * radius);
+        const int segments = 16;
+        for (int i = 1; i <= segments; i++)
         {
-            float a = i * MathF.Tau / 24;
-            var point = Camera.WorldToScreen(center + new Vector3(MathF.Cos(a), MathF.Sin(a), 0) * radius);
+            float a = i * MathF.Tau / segments;
+            var point = camera.WorldToScreen(center + new Vector3(MathF.Cos(a), MathF.Sin(a), 0) * radius);
             Graphics.DrawLine(prev, point, 1, Color.Cyan);
             prev = point;
         }
