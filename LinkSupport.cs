@@ -1,10 +1,10 @@
 using System;
-using System.Windows.Forms;
+using System.Collections.Generic;
 
 namespace Follower;
 
-// Only an aura observed on the leader acknowledges a cast. The caster can be
-// linked to another player or a minion. Keep retries independent of navigation.
+internal enum LinkState { Unavailable, OtherZone, Dead, Far, Grace, Missing, OtherCaster, UnknownSource, Ours }
+
 internal sealed class LinkSupport
 {
     internal static bool IsSkill(string id) =>
@@ -15,67 +15,96 @@ internal sealed class LinkSupport
 
     internal static bool HasMana(int mana, int cost) => cost >= 0 && mana >= cost;
 
-    // A slower VM observes larger screen jumps. Allow a small bounded correction
-    // before pressing, but never trust a different entity under the pointer.
-    internal static bool OnTarget(bool leaderHovered, float pixelsSquared, long frameMs)
+    // Prefer a confirmed source even if the player has overlapping buffs.
+    internal static LinkState IncludeSource(LinkState state, uint source, uint caster)
     {
-        float tolerance = Math.Clamp(frameMs * 0.75f, 16, 48);
-        return leaderHovered || pixelsSquared <= tolerance * tolerance;
+        if (state == LinkState.Ours || (source != 0 && source != uint.MaxValue && source == caster))
+            return LinkState.Ours;
+        if (state == LinkState.UnknownSource || source == 0 || source == uint.MaxValue)
+            return LinkState.UnknownSource;
+        return LinkState.OtherCaster;
     }
 
-    private long _leader, _missingSince, _retryAt, _aimAt;
-    private int _failures;
-    private Keys _aimKey;
+    internal sealed class Ally
+    {
+        internal readonly string Name;
+        internal bool Seen, Away;
+        internal LinkState State;
+        internal long MissingSince;
+        internal Ally(string name) => Name = name;
+    }
 
-    internal bool Aiming => _aimKey != Keys.None;
+    internal readonly List<Ally> Members = new(5);
+    internal int Confirmed, Unknown, Eligible, Missing;
+    private long _earliest, _retryAt;
+    private int _misses;
     internal bool Pending(long now) => now < _retryAt;
 
     internal void Reset()
     {
-        _leader = _retryAt = 0;
-        _failures = 0;
-        Interrupt();
+        Members.Clear();
+        Confirmed = Unknown = Eligible = Missing = _misses = 0;
+        _earliest = _retryAt = 0;
     }
 
-    internal void Interrupt()
+    internal void BeginRoster()
     {
-        _missingSince = _aimAt = 0;
-        _aimKey = Keys.None;
+        foreach (var m in Members) m.Seen = false;
     }
 
-    internal bool NeedsCast(long leader, bool active, long now)
+    internal void Include(string name, string caster, bool away)
     {
-        if (leader != _leader || active)
+        name = name?.Trim();
+        if (string.IsNullOrEmpty(name) || string.Equals(name, caster, StringComparison.OrdinalIgnoreCase)) return;
+        foreach (var m in Members)
         {
-            Reset();
-            _leader = leader;
+            if (!string.Equals(name, m.Name, StringComparison.OrdinalIgnoreCase)) continue;
+            m.Seen = true;
+            m.Away = away;
+            return;
         }
-        if (active || leader == 0 || Pending(now)) return false;
-        if (_missingSince == 0) _missingSince = now;
-        return now - _missingSince >= 80;
+        Members.Add(new Ally(name) { Seen = true, Away = away });
     }
 
-    internal enum Action { Aim, Wait, Press, Skip }
-
-    internal Action Aim(Keys key, long now, bool onLeader, bool otherTarget)
+    internal void EndRoster()
     {
-        if (!Aiming)
+        Members.RemoveAll(static m => !m.Seen);
+    }
+
+    internal void BeginSample() => Confirmed = Unknown = Eligible = Missing = 0;
+
+    internal void Observe(Ally member, LinkState state, long now)
+    {
+        bool needsLink = state is LinkState.Missing or LinkState.OtherCaster;
+        if (needsLink || state is LinkState.Ours or LinkState.UnknownSource) Eligible++;
+        if (state == LinkState.Ours) Confirmed++;
+        if (state == LinkState.UnknownSource) Unknown++;
+        if (needsLink)
         {
-            _aimKey = key;
-            _aimAt = now;
-            return Action.Aim;
+            if (member.MissingSince == 0) member.MissingSince = now;
+            if (now - member.MissingSince >= 70) Missing++;
         }
-        if (_aimKey != key || now - _aimAt > 150) return Action.Skip;
-        if (now - _aimAt < 25) return Action.Wait;
-        if (otherTarget) return now - _aimAt < 65 ? Action.Wait : Action.Skip;
-        return onLeader ? Action.Press : Action.Aim;
+        else
+        {
+            // The game selects the recipient. Progress on ANY missing ally
+            // permits the next key, even before the full timeout has elapsed.
+            if (member.MissingSince != 0 && state is (LinkState.Ours or LinkState.UnknownSource))
+            {
+                _retryAt = 0;
+                _misses = 0;
+            }
+            member.MissingSince = 0;
+        }
+        member.State = state;
     }
 
-    internal void Sent(long now, double castMs)
+    internal bool Due(long now) => Missing > 0 && now >= _earliest && !Pending(now);
+
+    internal void Sent(long now, double castMs, int gap)
     {
-        Interrupt();
-        int wait = castMs > 0 ? (int)Math.Clamp(castMs, 300, 2500) : 1000;
-        _retryAt = now + wait + 300 + 800 * _failures;
-        _failures = Math.Min(4, _failures + 1);
+        _earliest = now + Math.Max(100, gap);
+        int wait = castMs > 0 ? (int)Math.Clamp(castMs, 250, 2500) : 850;
+        _retryAt = now + wait + 175 + 650 * _misses;
+        _misses = Math.Min(5, _misses + 1);
     }
 }

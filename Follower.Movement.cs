@@ -362,7 +362,7 @@ public partial class Follower
             if (_nav.Moving) _brakeDeadline = 0;
             if (_brakeDeadline > now)
             {
-                if (!_linkOwnsCursor && DateTime.Now >= _nextMovementKeyTapAt && AimMove(plan.Brake ? plan.Target : player) &&
+                if (DateTime.Now >= _nextMovementKeyTapAt && AimMove(plan.Brake ? plan.Target : player) &&
                     QueueMovementKeyTap(20, 1))
                 {
                     _brakeDeadline = 0;

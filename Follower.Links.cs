@@ -1,5 +1,7 @@
 using System;
 using System.Numerics;
+using System.Collections.Generic;
+using ExileCore2.Shared.Enums;
 using System.Windows.Forms;
 using ExileCore2;
 using ExileCore2.PoEMemory.Components;
@@ -14,12 +16,12 @@ public partial class Follower
     private readonly LinkSupport _link = new();
     private long _nextLinkCheck, _linkStatusAt, _linkPreviewAt, _linkInputUntil, _nextLinkInput;
     private string _linkStatus = "", _linkPreview = "";
-    private bool _linkOwnsCursor;
 
     private void ResetLink()
     {
         _link.Reset();
-        _linkOwnsCursor = false;
+        _linkPlayers.Clear();
+        _nextLinkRoster = _linkCaster = 0;
         _nextLinkCheck = _linkStatusAt = _linkPreviewAt = _linkInputUntil = _nextLinkInput = 0;
     }
 
@@ -74,127 +76,198 @@ public partial class Follower
         Hexa.NET.ImGui.ImGui.Text("Holyflame Link | " + _linkPreview);
     }
 
-    private static bool ReadLinkBuffs(Entity who, out bool recipient)
+    private static LinkState LinkBuffs(Entity who, uint caster)
     {
-        recipient = false;
         var buffs = who.GetComponent<Buffs>()?.BuffsList;
-        if (buffs == null) return false;
+        if (buffs == null) return LinkState.Unavailable;
+        var state = LinkState.Missing;
         foreach (var buff in buffs)
         {
             var name = buff?.Name;
-            if (name == "grace_period") return false;
-            if (LinkSupport.IsRecipient(name)) recipient = true;
+            if (name == "grace_period") return LinkState.Grace;
+            if (!LinkSupport.IsRecipient(name)) continue;
+            uint source = buff.SourceEntityId;
+            if (source is 0 or uint.MaxValue)
+            {
+                try
+                {
+                    var entity = buff.SourceEntity;
+                    if (entity?.IsValid == true) source = entity.Id;
+                }
+                catch { /* The buff can outlive its source entity. */ }
+            }
+            state = LinkSupport.IncludeSource(state, source, caster);
         }
-        return true;
+        return state;
     }
 
-    private bool DeferLink(string reason, int ms = 100)
+    private readonly Dictionary<string, Entity> _linkPlayers = new(StringComparer.OrdinalIgnoreCase);
+    private long _nextLinkRoster;
+    private uint _linkCaster;
+
+    private void RefreshLinkRoster(Entity me)
     {
-        _link.Interrupt();
+        var caster = me.GetComponent<Player>()?.PlayerName?.Trim();
+        if (string.IsNullOrEmpty(caster)) { _link.Reset(); _linkPlayers.Clear(); return; }
+        var panel = GameController.IngameState.IngameUi.PartyElement;
+        var info = panel?.Information;
+        _link.BeginRoster();
+        if (info != null && info.Count > 0)
+        {
+            foreach (var entry in info)
+                _link.Include(entry.Key, caster, entry.Value.IsInDifferentZone);
+        }
+        else
+        {
+            var rows = panel?.PlayerElements;
+            if (rows != null)
+                foreach (var row in rows) _link.Include(row.PlayerName, caster, false);
+        }
+        _link.EndRoster();
+        _linkPlayers.Clear();
+        if (_link.Members.Count == 0) return;
+        var players = GameController.EntityListWrapper?.ValidEntitiesByType[EntityType.Player];
+        foreach (var m in _link.Members)
+        {
+            if (m.Away) continue;
+            var ally = FollowPolicy.Same(_cachedLeaderName, m.Name) && _followTarget != null
+                ? _followTarget : FindLeaderIn(players, m.Name);
+            if (ally != null) _linkPlayers[m.Name] = ally;
+        }
+    }
+
+    private LinkState SampleAlly(LinkSupport.Ally member, Vector3 player, int range)
+    {
+        if (member.Away) return LinkState.OtherZone;
+        try
+        {
+            if (!_linkPlayers.TryGetValue(member.Name, out var ally) || !ally.IsValid || ally.Id == _linkCaster ||
+                !FollowPolicy.Same(ally.GetComponent<Player>()?.PlayerName, member.Name))
+                return LinkState.Unavailable;
+            if (!ally.IsAlive) return LinkState.Dead;
+            var pos = ally.Pos;
+            float distance = FollowNavigation.Distance(player, pos);
+            if (pos == Vector3.Zero || !float.IsFinite(distance)) return LinkState.Unavailable;
+            if (distance > range) return LinkState.Far;
+            return LinkBuffs(ally, _linkCaster);
+        }
+        catch { return LinkState.Unavailable; }
+    }
+
+    private void DeferLink(string reason, int ms = 65)
+    {
         _linkStatus = reason;
         _nextLinkCheck = Environment.TickCount64 + ms;
-        return false;
     }
 
-    // True reserves only the pointer for this decision. A* and the normal
-    // movement/sprint scheduler keep running, including during acknowledgement.
-    private bool TickLink(Vector3 player, Vector3 leader)
+    // Only the skill key is sent. Neither movement nor the pointer is owned by Link.
+    private void TickLink(Vector3 player)
     {
         var cfg = Settings.BuffsFollower?.Links;
         if (cfg?.Holyflame.Value != true)
         {
             if (_linkStatusAt != 0) ResetLink();
-            return false;
+            return;
         }
         long now = Environment.TickCount64;
-        if (now < _nextLinkCheck) return false;
+        if (now < _nextLinkCheck) return;
         using var scope = ProfileScope("Follower.Buffs.Link");
         try
         {
-            if (now - _linkStatusAt > 350) _link.Interrupt();
+            var me = GameController.Player;
+            if (me.Id != _linkCaster || now - _linkStatusAt > 600)
+            {
+                _link.Reset();
+                _linkPlayers.Clear();
+                _nextLinkRoster = 0;
+                _linkCaster = me.Id;
+            }
             _linkStatusAt = now;
             var area = GameController.Area?.CurrentArea;
-            var target = _followTarget;
-            var me = GameController.Player;
             if (area == null || area.IsTown || area.IsPeaceful || area.IsHideout)
-                return DeferLink("Peaceful area", 250);
-            if (target == null || !target.IsValid || !target.IsAlive || target.Address == me.Address ||
-                !FollowPolicy.Same(target.GetComponent<Player>()?.PlayerName, Settings.General.LeaderName.Value))
-                return DeferLink("Waiting for a living leader");
-            if (!ReadLinkBuffs(target, out bool active))
-                return DeferLink("Waiting for leader buffs / grace");
-            if (!_link.NeedsCast(target.Address, active, now))
             {
-                _linkStatus = active ? "Active on leader" : _link.Pending(now) ? "Sent / waiting for leader buff" : "Checking leader";
-                _nextLinkCheck = now + (active ? 65 : 35);
-                return false;
+                _link.Reset();
+                _nextLinkRoster = 0;
+                DeferLink("Peaceful area", 250);
+                return;
             }
-            float distance = FollowNavigation.Distance(player, leader);
-            if (!float.IsFinite(distance) || distance > cfg.MaxDistance.Value)
-                return DeferLink("Closing distance");
-            // The pointer is also the movement destination. Never steer through a wall
-            // while A* is navigating around it, or interfere with a braking tap.
-            if (!Settings.Navigation.Classic.Value && (_brakeDeadline > now || _nav.RoundingCorner(now) ||
-                (distance > 100 && _nav.Grid.Ready && !_nav.Grid.Clear(GridPoint.From(player), GridPoint.From(leader)))))
-                return DeferLink("Following route", 65);
-            if (SupportInputBlocked() || Mouse.IsGuardLocked || !ReadLinkBuffs(me, out _) ||
-                Input.IsKeyDown(Keys.ControlKey) || Input.IsKeyDown(Keys.ShiftKey) || Input.IsKeyDown(Keys.Menu))
-                return DeferLink("UI, grace or interaction");
+            if (now >= _nextLinkRoster)
+            {
+                RefreshLinkRoster(me);
+                _nextLinkRoster = now + 250;
+            }
+            _link.BeginSample();
+            foreach (var m in _link.Members)
+                _link.Observe(m, SampleAlly(m, player, cfg.MaxDistance.Value), now);
+            if (!_link.Due(now))
+            {
+                string status = _link.Members.Count == 0 ? "Waiting for party" :
+                    _link.Eligible == 0 ? "No eligible allies" :
+                    _link.Confirmed == _link.Eligible ? "All nearby linked" :
+                    _link.Confirmed + _link.Unknown == _link.Eligible ? "Source unconfirmed" :
+                    _link.Pending(now) ? "Sent / waiting for buff" : "Checking party";
+                DeferLink(status, _link.Eligible == 0 ? 120 : 45);
+                return;
+            }
             if (now < _nextLinkInput)
             {
                 _nextLinkCheck = _nextLinkInput;
-                _linkStatus = "Waiting for banner gap";
-                return false;
+                _linkStatus = "Banner gap";
+                return;
             }
+            if (SupportInputBlocked() || Mouse.IsGuardLocked ||
+                LinkBuffs(me, _linkCaster) is LinkState.Grace or LinkState.Unavailable ||
+                Input.IsKeyDown(Keys.ControlKey) || Input.IsKeyDown(Keys.ShiftKey) || Input.IsKeyDown(Keys.Menu))
+            { DeferLink("UI, grace or interaction"); return; }
             var skill = ReadLinkBar(cfg, out var key);
-            if (skill == null) return DeferLink("Not on active bar", 300);
+            if (skill == null) { DeferLink("Not on active bar", 250); return; }
             if (!BannerBindings.CanPress(key, _movementKeyDownByPlugin ? _heldMoveKey : Keys.None, _heldSprintKey) ||
-                Input.IsKeyDown(key)) return DeferLink("Check key / key busy", 150);
+                Input.IsKeyDown(key)) { DeferLink("Check key / key busy"); return; }
             var life = me.GetComponent<Life>();
             if (life == null || !LinkSupport.HasMana(life.CurMana, skill.Cost))
-                return DeferLink("Waiting for mana");
+            { DeferLink("Waiting for mana"); return; }
             if (!skill.CanBeUsed || !skill.CanBeUsedWithWeapon || !skill.AllowedToCast || skill.IsOnCooldown)
-                return DeferLink("Skill not ready");
-            var center = target.BoundsCenterPos;
-            if (center == Vector3.Zero || !float.IsFinite(center.LengthSquared()))
-                return DeferLink("Waiting for leader position");
-            var window = GameController.Window.GetWindowRectangle();
-            var local = Camera.WorldToScreen(center);
-            var point = local + window.Location;
-            if (local.X < 5 || local.Y < 5 || local.X >= window.Width - 5 || local.Y >= window.Height - 5 ||
-                !Mouse.IsPointReasonable(point) || !GameController.Window.IsForeground() || GameController.IsLoading)
-                return DeferLink("Leader off screen");
-            var hover = _link.Aiming ? GameController.IngameState.TargetedEntity : null;
-            bool other = hover?.IsValid == true && hover.Id != target.Id;
-            bool aimed = LinkSupport.OnTarget(hover?.IsValid == true && !other,
-                Vector2.DistanceSquared(Mouse.GetCursorPositionVector(), point), _decisionGap);
-            _linkStatus = "Aiming at leader";
-            switch (_link.Aim(key, now, aimed, other))
-            {
-                case LinkSupport.Action.Skip:
-                    return DeferLink("Target moved or obstructed", 225);
-                case LinkSupport.Action.Aim:
-                    if (!Mouse.SetCursorPos((int)MathF.Round(point.X), (int)MathF.Round(point.Y)))
-                        return DeferLink("Cursor unavailable");
-                    _lastCursorMoveTarget = Vector2.Zero;
-                    return true;
-                case LinkSupport.Action.Press:
-                    // Refresh the position once more for a running leader. Do not
-                    // release Move or sprint, or wait here for the cast animation.
-                    if (!Mouse.SetCursorPos((int)MathF.Round(point.X), (int)MathF.Round(point.Y)))
-                        return DeferLink("Cursor unavailable");
-                    double castMs = skill.CastTime.TotalMilliseconds;
-                    if (!InputHelper.SendInputPress(new HotkeyNodeValue(key)))
-                        return DeferLink("Key rejected", 250);
-                    long sent = Environment.TickCount64;
-                    _link.Sent(sent, castMs);
-                    _linkInputUntil = sent + 100;
-                    _linkStatus = "Sent / waiting for leader buff";
-                    return true;
-                default:
-                    return true;
-            }
+            { DeferLink("Skill not ready", 45); return; }
+            double castMs = skill.CastTime.TotalMilliseconds;
+            if (!GameController.Window.IsForeground() || GameController.IsLoading ||
+                !InputHelper.SendInputPress(new HotkeyNodeValue(key)))
+            { DeferLink("Key unavailable", 200); return; }
+            long sent = Environment.TickCount64;
+            _link.Sent(sent, castMs, cfg.GapMs.Value);
+            _linkInputUntil = sent + 100;
+            DeferLink("Sent / waiting for buff", 45);
         }
-        catch (Exception ex) { return DeferLink("Read failed: " + ex.GetType().Name, 300); }
+        catch (Exception ex)
+        {
+            _link.Reset();
+            _nextLinkRoster = 0;
+            DeferLink("Read failed: " + ex.GetType().Name, 300);
+        }
+    }
+
+    private void DrawLinkCoverage(Action<string> draw)
+    {
+        if (Environment.TickCount64 - _linkStatusAt > 500)
+        {
+            draw("Holyflame Link | Waiting for Follow");
+            return;
+        }
+        draw($"Holyflame Link | Mine {_link.Confirmed}/{_link.Eligible} nearby | {_linkStatus}");
+        foreach (var m in _link.Members)
+        {
+            string label = m.State switch
+            {
+                LinkState.Ours => "Linked",
+                LinkState.UnknownSource => "Buff present / source unknown",
+                LinkState.OtherCaster => "Another caster",
+                LinkState.OtherZone => "Other area",
+                LinkState.Far => "Out of range",
+                LinkState.Dead => "Dead",
+                LinkState.Grace => "Grace",
+                LinkState.Missing => "Missing",
+                _ => "Unavailable"
+            };
+            draw(m.Name + " | " + label);
+        }
     }
 }
