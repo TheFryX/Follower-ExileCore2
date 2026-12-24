@@ -22,7 +22,7 @@ public partial class Follower
     private BannerMember[] _bannerMembers = Array.Empty<BannerMember>();
     private string _partyText, _partyLeader, _partyCaster;
     private long _nextRoster, _nextPartyBuffs, _partyStatusAt;
-    private readonly HashSet<string> _bannerRoster = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, bool> _bannerRoster = new(StringComparer.OrdinalIgnoreCase);
 
     private void ResetBannerParty()
     {
@@ -34,29 +34,18 @@ public partial class Follower
 
     private void RefreshBannerRoster()
     {
-        _bannerRoster.Clear();
         foreach (var member in _bannerMembers)
         {
             member.Player = null;
             member.Skip = "not in party";
         }
-        var panel = GameController.IngameState.IngameUi.PartyElement;
-        var info = panel?.Information;
-        if (info != null)
-            foreach (var pair in info)
-                if (!pair.Value.IsInDifferentZone) _bannerRoster.Add(pair.Key.Trim());
-        if (info == null || info.Count == 0)
-        {
-            var rows = panel?.PlayerElements;
-            if (rows != null)
-                foreach (var row in rows)
-                    if (!string.IsNullOrWhiteSpace(row.PlayerName)) _bannerRoster.Add(row.PlayerName.Trim());
-        }
+        ReadSupportParty(_bannerRoster);
         if (_bannerRoster.Count == 0) return;
         var players = GameController.EntityListWrapper?.ValidEntitiesByType[EntityType.Player];
         foreach (var member in _bannerMembers)
         {
-            if (!_bannerRoster.Contains(member.Name)) continue;
+            if (!_bannerRoster.TryGetValue(member.Name, out bool away)) continue;
+            if (away) { member.Skip = "other area"; continue; }
             member.Player = FindLeaderIn(players, member.Name);
             member.Skip = "not nearby";
         }

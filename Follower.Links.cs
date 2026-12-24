@@ -21,6 +21,7 @@ public partial class Follower
     {
         _link.Reset();
         _linkPlayers.Clear();
+        _linkRoster.Clear();
         _nextLinkRoster = _linkCaster = 0;
         _nextLinkCheck = _linkStatusAt = _linkPreviewAt = _linkInputUntil = _nextLinkInput = 0;
     }
@@ -105,35 +106,39 @@ public partial class Follower
     private long _nextLinkRoster;
     private uint _linkCaster;
 
+    private readonly Dictionary<string, bool> _linkRoster = new(StringComparer.OrdinalIgnoreCase);
+
     private void RefreshLinkRoster(Entity me)
     {
         var caster = me.GetComponent<Player>()?.PlayerName?.Trim();
-        if (string.IsNullOrEmpty(caster)) { _link.Reset(); _linkPlayers.Clear(); return; }
-        var panel = GameController.IngameState.IngameUi.PartyElement;
-        var info = panel?.Information;
+        // A missing local name must not suppress the other members. SampleAlly
+        // independently rejects the local entity by id.
         _link.BeginRoster();
-        if (info != null && info.Count > 0)
+        ReadSupportParty(_linkRoster);
+        foreach (var pair in _linkRoster)
+            _link.Include(pair.Key, caster, pair.Value);
+        // Follower has an independent character lookup. Keep the configured
+        // leader available even if Core temporarily loses the party rows.
+        var leader = _followTarget;
+        if (leader?.IsValid == true && leader.Id != me.Id)
         {
-            foreach (var entry in info)
-                _link.Include(entry.Key, caster, entry.Value.IsInDifferentZone);
+            var name = leader.GetComponent<Player>()?.PlayerName;
+            if (FollowPolicy.Same(name, Settings.General.LeaderName.Value))
+                _link.Include(name, caster, false, supplemental: true);
         }
-        else
-        {
-            var rows = panel?.PlayerElements;
-            if (rows != null)
-                foreach (var row in rows) _link.Include(row.PlayerName, caster, false);
-        }
-        _link.EndRoster();
         _linkPlayers.Clear();
         if (_link.Members.Count == 0) return;
         var players = GameController.EntityListWrapper?.ValidEntitiesByType[EntityType.Player];
         foreach (var m in _link.Members)
         {
-            if (m.Away) continue;
+            if (!m.Seen || m.Away) continue;
             var ally = FollowPolicy.Same(_cachedLeaderName, m.Name) && _followTarget != null
                 ? _followTarget : FindLeaderIn(players, m.Name);
-            if (ally != null) _linkPlayers[m.Name] = ally;
+            if (ally == null) continue;
+            if (ally.Id == me.Id) { m.Seen = false; continue; }
+            _linkPlayers[m.Name] = ally;
         }
+        _link.EndRoster();
     }
 
     private LinkState SampleAlly(LinkSupport.Ally member, Vector3 player, int range)

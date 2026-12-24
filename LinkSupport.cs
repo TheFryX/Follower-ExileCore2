@@ -52,13 +52,14 @@ internal sealed class LinkSupport
         foreach (var m in Members) m.Seen = false;
     }
 
-    internal void Include(string name, string caster, bool away)
+    internal void Include(string name, string caster, bool away, bool supplemental = false)
     {
         name = name?.Trim();
         if (string.IsNullOrEmpty(name) || string.Equals(name, caster, StringComparison.OrdinalIgnoreCase)) return;
         foreach (var m in Members)
         {
             if (!string.Equals(name, m.Name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (m.Seen && supplemental) return;
             m.Seen = true;
             m.Away = away;
             return;
