@@ -180,6 +180,19 @@ public partial class Follower
         Hexa.NET.ImGui.ImGui.Text("Banner bindings | " + _bindingPreview);
     }
 
+    private bool SupportInputBlocked()
+    {
+        var state = GameController.IngameState;
+        var ui = state?.IngameUi;
+        return ui == null || GameController.Game.IsEscapeState || state.FocusedInputElement != null ||
+            ui.ChatPanel?.ChatInputElement?.IsVisible == true || ui.ChatTitlePanel?.IsVisible == true || ui.OpenRightPanel?.IsVisible == true ||
+            ui.OpenLeftPanel?.IsVisible == true || ui.WorldMap?.IsVisible == true ||
+            ui.TradeWindow?.IsVisible == true || ui.TreePanel?.IsVisible == true ||
+            _leaderPortalEntryRequested || _partyTeleport?.HasPendingTeleport == true ||
+            _pickUpManager?.IsActive == true || _escapeTapDownByPlugin || _reviveLabel != null ||
+            _nextForcedInputReleaseAt != DateTime.MinValue || Mouse.LeftAlreadyDown();
+    }
+
     private void TickBanners(Vector3 player, Vector3 leader)
     {
         var cfg = Settings.BuffsFollower?.Banners;
@@ -226,15 +239,7 @@ public partial class Follower
             // Observe coverage during the gap too. Otherwise a short-lived aura can
             // come and go between casts without acknowledging the previous banner.
             if (!showStatus && (needed == 0 || !_banners.GapElapsed(now))) return;
-            var state = GameController.IngameState;
-            var ui = state?.IngameUi;
-            if (ui == null || GameController.Game.IsEscapeState || state.FocusedInputElement != null ||
-                ui.ChatPanel?.ChatInputElement?.IsVisible == true || ui.ChatTitlePanel?.IsVisible == true || ui.OpenRightPanel?.IsVisible == true ||
-                ui.OpenLeftPanel?.IsVisible == true || ui.WorldMap?.IsVisible == true ||
-                ui.TradeWindow?.IsVisible == true || ui.TreePanel?.IsVisible == true ||
-                _leaderPortalEntryRequested || _partyTeleport?.HasPendingTeleport == true ||
-                _pickUpManager?.IsActive == true || _escapeTapDownByPlugin || _reviveLabel != null ||
-                _nextForcedInputReleaseAt != DateTime.MinValue || Mouse.LeftAlreadyDown())
+            if (SupportInputBlocked())
             { _bannerStatus = "UI or interaction"; return; }
 
             ready = ReadBannerBar(cfg, enabled, _bannerKeys, _bannerGlory, out equipped, out invalid) & needed;
@@ -250,7 +255,9 @@ public partial class Follower
             {
                 if (InputHelper.SendInputPress(new HotkeyNodeValue(_bannerKeys[cast])))
                 {
-                    _banners.Pressed(cast, Environment.TickCount64, cfg.GapMs.Value, _coverage.Ranks[cast]);
+                    long sent = Environment.TickCount64;
+                    _banners.Pressed(cast, sent, cfg.GapMs.Value, _coverage.Ranks[cast]);
+                    _nextLinkInput = sent + 100;
                 }
                 else { _bannerStatus = "Input rejected"; _nextBannerCheck = now + 100; return; }
             }

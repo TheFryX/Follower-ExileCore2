@@ -831,6 +831,29 @@ public class FollowerBuffSettings
     [Menu("Banner - Support")]
     [Submenu(CollapsedByDefault = true)]
     public BannerSupportSettings Banners { get; set; } = new();
+
+    [Menu("Link Support")]
+    [Submenu(CollapsedByDefault = true)]
+    public LinkSupportSettings Links { get; set; } = new();
+}
+
+[Submenu(CollapsedByDefault = true)]
+public class LinkSupportSettings
+{
+    [Menu("Holyflame Link", "Aim at the living leader from General when their link buff is missing. Requires Follow and a skill bar slot.")]
+    public ToggleNode Holyflame { get; set; } = new(false);
+
+    [Menu("Auto key from skill bar", "Use a separate keyboard key without Ctrl, Shift or Alt.")]
+    public ToggleNode AutoKey { get; set; } = new(true);
+
+    [Menu("Holyflame Link manual key", "Used only with automatic key detection off. Match the binding in game.")]
+    public HotkeyNodeV2 Key { get; set; } = new(Keys.None) { AllowControllerKeys = false };
+
+    [Menu("Maximum distance to leader", "World units. Outside this distance the follower keeps moving instead of attempting a link.")]
+    public RangeNode<int> MaxDistance { get; set; } = new(500, 100, 1200);
+
+    [Menu("Show link status", "Shows casting, missing mana and confirmation from the leader's buff list.")]
+    public ToggleNode ShowStatus { get; set; } = new(false);
 }
 
 [Submenu(CollapsedByDefault = true)]

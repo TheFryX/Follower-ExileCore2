@@ -167,6 +167,7 @@ private Random random = new Random();
     {
         base.DrawSettings();
         DrawBannerBindings();
+        DrawLinkBinding();
         DrawTradeDumpIgnoredCellsSettings();
 
         // DrawSettings can be opened before the plugin has been initialized/enabled.
@@ -381,6 +382,8 @@ private Random random = new Random();
     {
         using var __profileScope = ProfileScope("Follower.InputScheduler.TryMoveCursorForMovement");
         if (Mouse.IsGuardLocked || !Mouse.IsPointReasonable(screenPos)) return false;
+        // A direct movement tap can use the leader under the pointer during a link.
+        if (_linkOwnsCursor) return true;
 
         var now = DateTime.Now;
         var distance = _lastCursorMoveTarget == Vector2.Zero
@@ -858,6 +861,7 @@ private Random random = new Random();
         var __renderProfileStart = _spikeProfiler?.Begin("Render.Total") ?? 0L;
         try
         {
+            _linkOwnsCursor = false;
             ProcessPendingInputReleases();
             if (Settings.General.PanicPauseHotkey.PressedOnce())
             {
@@ -1080,7 +1084,11 @@ private Random random = new Random();
 
             if (!portalActive && _followTarget != null &&
                 (_tasks.Count == 0 || _tasks[0].Type == TaskNode.TaskNodeType.Movement))
-                TickBanners(playerPosition, leaderPosition);
+            {
+                _linkOwnsCursor = TickLink(playerPosition, leaderPosition);
+                if (!_linkOwnsCursor && Environment.TickCount64 >= _linkInputUntil)
+                    TickBanners(playerPosition, leaderPosition);
+            }
 
             if (portalActive || _followTarget == null)
             {
@@ -1171,7 +1179,7 @@ private Random random = new Random();
                             _tasks.Add(new TaskNode(_followTarget.Pos, Settings.General.PathfindingNodeDistance));
                     }
 
-                    if (Environment.TickCount64 >= _nextQuestScan)
+                    if (!_linkOwnsCursor && Environment.TickCount64 >= _nextQuestScan)
                     {
                         _nextQuestScan = Environment.TickCount64 + (nav.VmMode.Value ? 300 : 180);
                         //Check if we should add quest loot logic. We're close to leader already
@@ -1538,7 +1546,9 @@ private Random random = new Random();
             bool showBanner = banner?.Enabled.Value == true &&
                 (banner.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value);
             bool showDebug = Settings.Debug.ShowRuntimeOverlay.Value;
-            if (!showBanner && !showDebug)
+            var link = Settings.BuffsFollower?.Links;
+            bool showLink = link?.Holyflame.Value == true && (link.ShowStatus.Value || showDebug);
+            if (!showBanner && !showDebug && !showLink)
                 return;
 
             var x = Settings.Debug.RuntimeOverlayX.Value;
@@ -1554,6 +1564,9 @@ private Random random = new Random();
                 DrawLine("Banners (leader) | " + (Environment.TickCount64 - _lastBannerStatusAt > 400
                     ? "Waiting for follow / leader" : _bannerStatus));
             if (showBanner) DrawPartyCoverage(banner, DrawLine);
+            if (showLink)
+                DrawLine("Holyflame Link | " + (Environment.TickCount64 - _linkStatusAt > 500
+                    ? "Waiting for follow / leader" : _linkStatus));
             if (!showDebug) return;
             DrawLine($"Follower mode: {_runtimeMode}");
             if (!string.IsNullOrWhiteSpace(_runtimeDetail)) DrawLine($"Detail: {_runtimeDetail}");

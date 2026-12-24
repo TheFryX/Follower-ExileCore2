@@ -69,6 +69,7 @@ public partial class Follower
         {
             EndRevive();
             ResetBanners();
+            ResetLink();
             Array.Clear(_reviveSkips);
             _lastReviveUiCount = -1;
             _nextReviveScan = 0;
@@ -361,7 +362,7 @@ public partial class Follower
             if (_nav.Moving) _brakeDeadline = 0;
             if (_brakeDeadline > now)
             {
-                if (DateTime.Now >= _nextMovementKeyTapAt && AimMove(plan.Brake ? plan.Target : player) &&
+                if (!_linkOwnsCursor && DateTime.Now >= _nextMovementKeyTapAt && AimMove(plan.Brake ? plan.Target : player) &&
                     QueueMovementKeyTap(20, 1))
                 {
                     _brakeDeadline = 0;
