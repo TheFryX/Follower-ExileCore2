@@ -15,7 +15,7 @@ public partial class Follower
     private readonly CullCombat _cull = new();
     private readonly CullInputGuard _cullGuard = new();
     private Keys _observedKey;
-    private long _bindingSince;
+    private long _bindingSince, _nextIdleScan;
     private readonly Dictionary<string, bool> _cullParty = new(StringComparer.OrdinalIgnoreCase);
     private CullThresholds _cullLimits;
     private Entity _cullTarget, _otherCarry;
@@ -25,12 +25,25 @@ public partial class Follower
     private string _cullStatus = "", _carryName = "", _cullPreview = "";
     private long _nextCullPreview;
 
+    private int _earlyStarts, _directStarts, _bridges;
+    private bool _bridging, _earlyTarget;
+    private bool CloseToCarry()
+    {
+        var cfg = Settings.BuffsFollower?.Culling;
+        if (cfg?.Enabled.Value != true || !cfg.CloseCarry.Value ||
+            (!string.IsNullOrWhiteSpace(cfg.Carry.Value) && !FollowPolicy.Same(cfg.Carry.Value, Settings.General.LeaderName.Value)))
+            return false;
+        var area = GameController.Area?.CurrentArea;
+        return area != null && !area.IsTown && !area.IsHideout && !area.IsPeaceful;
+    }
+
     private void ReleaseCull()
     {
         if (_heldCull == Keys.None) return;
         Input.KeyUp(_heldCull);
         _heldCull = Keys.None;
-        _nextCullStart = Environment.TickCount64 + 110;
+        _bridging = false;
+        _nextCullStart = Environment.TickCount64 + 45;
     }
 
     private void ResetCull(bool area = false)
@@ -38,12 +51,14 @@ public partial class Follower
         ReleaseCull();
         _cull.Reset();
         _cullTarget = _otherCarry = null;
+        _nextIdleScan = 0;
         _cullCursor = 0;
         _lastCullTick = _nextCarryRead = _nextCullCheck = _nextCullStats = 0;
         _cullParty.Clear();
         if (area)
         {
             _cullGuard.Reset();
+            _earlyStarts = _directStarts = _bridges = 0;
             _observedKey = Keys.None;
             _cullLimits = default;
         }
@@ -113,14 +128,18 @@ public partial class Follower
         if (pos == Vector3.Zero || !(FollowNavigation.Distance(player, pos) <= cfg.Radius.Value) ||
             !(FollowNavigation.Distance(carry, pos) <= cfg.CarryRange.Value) ||
             !e.IsHostile || !e.IsAlive || !e.IsTargetable || e.IsHidden) return false;
-        int limit = _cullLimits.For((int)e.Rarity, cfg.Packs.Value, cfg.Rares.Value, cfg.Uniques.Value);
+        int rarity = (int)e.Rarity;
+        int limit = _cullLimits.For(rarity, cfg.Packs.Value, cfg.Rares.Value, cfg.Uniques.Value);
         if (limit == 0) return false;
         var life = e.GetComponent<Life>();
         if (life == null || life.Invulnerable) return false;
         hp = life.CurHP;
         int max = life.MaxHP;
         _cull.Observe(e.Id, hp, max, now);
-        return CullThresholds.InRange(hp, max, limit);
+        if (!CullCombat.Eligible(rarity, hp, max, limit, cfg.EarlyPacks.Value,
+            _cull.Active(now, cfg.DamageFallback.Value))) return false;
+        _earlyTarget = !CullThresholds.InRange(hp, max, limit);
+        return true;
     }
 
     private bool FindCullTarget(Vector3 player, Vector3 carry, CullingSettings cfg, long now, out int hp)
@@ -182,7 +201,7 @@ public partial class Follower
         {
             if (now - _lastCullTick > 350) ResetCull();
             _lastCullTick = now;
-            _nextCullCheck = now + 32;
+            _nextCullCheck = now + 16;
             var area = GameController.Area?.CurrentArea;
             var me = GameController.Player;
             if (area == null || area.IsTown || area.IsHideout || area.IsPeaceful ||
@@ -194,8 +213,8 @@ public partial class Follower
                 LinkBuffs(me, me.Id) is LinkState.Grace or LinkState.Unavailable)
                 return PauseCull("Grace, UI or interaction", true);
 
-            if (_cullGuard.Awaiting(now) && UsingBlades(me))
-                _cullGuard.Confirm(now);
+            bool usingBlades = (_heldCull != Keys.None || _cullGuard.Awaiting(now)) && UsingBlades(me);
+            if (usingBlades && _cullGuard.Awaiting(now)) _cullGuard.Confirm(now);
             var carry = ResolveCarry(cfg, now);
             if (carry == null || carry.Id == me.Id) return PauseCull("Waiting for Carry", true);
             var pos = carry.Pos;
@@ -208,16 +227,28 @@ public partial class Follower
             _cull.Track(carry.Id, now, CullCombat.Offensive(usingSkill, actor.isAttacking,
                 action?.IsAttack == true || action?.IsSpell == true, action?.Name));
             if (_heldCull != Keys.None) _cull.OwnAttack(now);
-            if (!cfg.DamageFallback.Value && !_cull.Direct(now)) return PauseCull("Waiting for Carry attack");
+            if (!_cull.Active(now, cfg.DamageFallback.Value))
+            {
+                // Sample HP less often between packs. A Carry action skips this delay.
+                if (!cfg.DamageFallback.Value || now < _nextIdleScan) return PauseCull("Waiting for Carry attack");
+                _nextIdleScan = now + 40;
+            }
+            // Verify the key while approaching so the first attack does not have to wait for two samples.
+            if (_observedKey == Keys.None && now >= _nextCullStats && ReadCullBar(cfg, out var initialKey) != null)
+            {
+                _observedKey = initialKey;
+                _bindingSince = now;
+            }
             if (now >= _nextCullStats)
             {
                 _cullLimits = Thresholds(me);
                 _nextCullStats = now + 250;
             }
-            if (!FindCullTarget(player, pos, cfg, now, out int hp))
-                return PauseCull("No enemy in cull range");
+            bool found = FindCullTarget(player, pos, cfg, now, out int hp);
             if (!_cull.Active(now, cfg.DamageFallback.Value)) return PauseCull("Waiting for combat");
-            if (!_cull.Progress(_cullTarget.Id, hp, now))
+            if (!_cull.Sustain(now, found, _heldCull != Keys.None, cfg.DamageFallback.Value))
+                return PauseCull("No enemy in cull range");
+            if (found && !_cull.Progress(_cullTarget.Id, hp, now))
             {
                 _cullTarget = null;
                 return PauseCull("No damage progress");
@@ -244,16 +275,21 @@ public partial class Follower
                     return PauseCull("Waiting for skill");
                 _heldCull = key;
                 _cullGuard.Started(now);
+                if (_earlyTarget) ++_earlyStarts;
+                if (_cull.Direct(now)) ++_directStarts;
                 Input.KeyDown(key);
             }
             else
             {
-                if (!_cullGuard.Continue(now, UsingBlades(me)))
+                if (!_cullGuard.Continue(now, usingBlades))
                     return PauseCull("Whirling Blades not confirmed");
             }
             _cull.OwnAttack(now);
             _cullDeadline = now + 220;
-            _cullStatus = _cull.Direct(now) ? "Carry attacking" : "Nearby damage";
+            if (!found && !_bridging) ++_bridges;
+            _bridging = !found;
+            _cullStatus = !found ? "Between targets" : _earlyTarget ? "Early pack attack" :
+                _cull.Direct(now) ? "Carry attacking" : "Nearby damage";
             return true;
         }
         catch (Exception ex)
@@ -290,6 +326,7 @@ public partial class Follower
         if (Environment.TickCount64 - _lastCullTick > 500) { draw("Culling | Waiting for Follow / leader"); return; }
         draw($"Culling | {_observedKey} | {_cullStatus} | {_cullTarget?.Rarity}");
         if (_cullLimits.Normal > 0) draw(_cullLimits.ToString());
+        draw($"Early starts {_earlyStarts} | Carry starts {_directStarts} | Damage starts {_cullGuard.Attempts - _directStarts} | Gaps {_bridges}");
         draw($"Whirl observed after input | {_cullGuard.Confirmations}/{_cullGuard.Attempts} attempts this area");
     }
 }

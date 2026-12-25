@@ -30,10 +30,25 @@ internal sealed class CullCombat
         name is "WhirlingBladesPlayer" or "whirling_blades" or "Whirling Blades";
 
     internal static bool Offensive(bool usingAbility, bool attacking, bool offensiveSkill, string skill) =>
-        usingAbility && skill is not ("Move" or "DodgeRoll" or "DodgeRollPlayer" or "WeaponSwap") &&
+        usingAbility && !string.IsNullOrEmpty(skill) &&
+        skill is not ("Move" or "Interaction" or "DodgeRoll" or "DodgeRollPlayer" or "WeaponSwap") &&
         (attacking || offensiveSkill);
 
     private readonly Dictionary<uint, (int hp, int max, long at)> _seen = new();
+    private long _lastCandidate;
+
+    // Begin the animation while the target is still alive. The game still decides the kill.
+    internal static bool Eligible(int rarity, int hp, int max, int limit, bool early, bool active) =>
+        CullThresholds.InRange(hp, max, limit) ||
+        (early && active && rarity is 0 or 1 && limit > 0 && hp > 0 && max >= hp);
+
+    internal bool Sustain(long now, bool found, bool held, bool fallback)
+    {
+        if (!Active(now, fallback)) return false;
+        if (found) _lastCandidate = now;
+        return found || (held && _lastCandidate > 0 && now - _lastCandidate <= 180);
+    }
+
     private long _lastAttack, _lastDamage, _lastOwnHit;
     private uint _carry;
     private long _lastProgress;
@@ -52,7 +67,7 @@ internal sealed class CullCombat
     internal void Reset()
     {
         _carry = _target = 0;
-        _lastAttack = _lastDamage = _lastOwnHit = 0;
+        _lastCandidate = _lastAttack = _lastDamage = _lastOwnHit = 0;
         _seen.Clear();
     }
 

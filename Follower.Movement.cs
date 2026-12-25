@@ -333,7 +333,7 @@ public partial class Follower
         MovePlan plan;
         using (ProfileScope("Follower.AStar.Steering"))
             plan = _nav.Step(player, leader, Environment.TickCount64, n,
-                g.IsCloseFollowEnabled.Value, g.AntiStuckWatchdog.Value, g.AntiStuckMinProgressDistance.Value, approach);
+                g.IsCloseFollowEnabled.Value, g.AntiStuckWatchdog.Value, g.AntiStuckMinProgressDistance.Value, approach, !approach && CloseToCarry());
         _stepMs = System.Diagnostics.Stopwatch.GetElapsedTime(stepStart).TotalMilliseconds;
         if (plan.Recovery)
         {
@@ -425,7 +425,7 @@ public partial class Follower
         }
         if (!n.HardLockFollow.Value || _followTarget == null) return;
         var center = _lastTargetPosition;
-        var radius = n.HardLockRadius.Value;
+        var radius = FollowNavigation.StopRadius(n, CloseToCarry());
         var prev = camera.WorldToScreen(center + Vector3.UnitX * radius);
         const int segments = 16;
         for (int i = 1; i <= segments; i++)

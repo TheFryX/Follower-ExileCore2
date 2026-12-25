@@ -863,6 +863,11 @@ public class CullingSettings
     [Menu("Normal and magic monsters", "Disable if the build only culls rare and unique enemies.")]
     public ToggleNode Packs { get; set; } = new(true);
 
+    [Menu("Start early on packs", "Begin Whirling Blades on normal and magic monsters as combat starts, before the first hit. Does not change the actual cull threshold.")]
+    public ToggleNode EarlyPacks { get; set; } = new(true);
+    [Menu("Stay close to leader", "Cap Hard Lock stop distance at 60 while following on combat maps. Only when the leader is also the Carry.")]
+    public ToggleNode CloseCarry { get; set; } = new(true);
+
     [Menu("Enemy distance", "World units around the follower. Does not chase enemies or steer the cursor.")]
     public RangeNode<int> Radius { get; set; } = new(200, 50, 500);
     [Menu("Maximum distance to Carry", "World units. Stop attacking while catching up.")]

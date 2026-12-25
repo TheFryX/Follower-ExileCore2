@@ -187,12 +187,15 @@ internal sealed class FollowNavigation
         return new MovePlan(stop, reason, Brake: brake);
     }
 
+    internal static int StopRadius(NavigationSettings s, bool closeCarry) =>
+        closeCarry ? Math.Min(60, s.HardLockRadius.Value) : s.HardLockRadius.Value;
+
     public MovePlan Step(Vector3 player, Vector3 leader, long now, NavigationSettings s,
-        bool close, bool antiStuck, int minProgress, bool approach = false)
+        bool close, bool antiStuck, int minProgress, bool approach = false, bool closeCarry = false)
     {
         bool hard = s.HardLockFollow.Value;
         int reach = approach ? 425 : Math.Clamp(s.CursorReach.Value, 250, 1000);
-        int radius = approach ? 48 : hard ? s.HardLockRadius.Value :
+        int radius = approach ? 48 : hard ? StopRadius(s, closeCarry) :
             close ? Math.Min(s.FollowDistance.Value, s.CloseDistance.Value) : s.FollowDistance.Value;
         float gap = Distance(player, leader);
         long dt = now - _sample;
@@ -236,7 +239,7 @@ internal sealed class FollowNavigation
         _leader = leader;
         _player = player;
         float speed = _velocity.Length();
-        float buffer = approach ? 0 : hard ? 25 : 40;
+        float buffer = approach ? 0 : hard ? (closeCarry ? 12 : 25) : 40;
         if (hard && !approach) RememberTurn(player, leader);
         bool hasGrid = Grid.Ready;
         var start = GridPoint.From(player);
@@ -275,10 +278,10 @@ internal sealed class FollowNavigation
         if (visible && (gap <= stop || (!_moving && gap <= radius + buffer)))
             return Stop(player, leader, now, "Near leader");
         // A brief pause in position updates must not lock out a new chase.
-        if (!approach && now < _brakeUntil && visible && gap <= radius + 180 &&
+        if (!approach && !(hard && closeCarry) && now < _brakeUntil && visible && gap <= radius + 180 &&
             !(hard && speed > 60 && gap > radius + buffer))
             return new MovePlan(player, "Braking", Wait: true);
-        if (!approach && now >= _roundCornerUntil && visible && _moving && speed <= 45 && previousSpeed > 45
+        if (!approach && !(hard && closeCarry) && now >= _roundCornerUntil && visible && _moving && speed <= 45 && previousSpeed > 45
             && now - _lastLeaderMotion >= 100
             && gap <= radius + Math.Clamp(_speed * .22f, 0, 180) && now >= _brakeUntil)
         {

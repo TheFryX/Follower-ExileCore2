@@ -1062,7 +1062,7 @@ private Random random = new Random();
             if (_followTarget != null && _startCommandAt != 0 && _firstLeaderMs < 0)
                 _firstLeaderMs = Environment.TickCount64 - _startCommandAt;
             bool catchUp = !nav.Classic.Value && nav.HardLockFollow.Value && _followTarget != null &&
-                (FollowNavigation.Distance(playerPosition, leaderPosition) > nav.HardLockRadius.Value + 25 ||
+                (FollowNavigation.Distance(playerPosition, leaderPosition) > FollowNavigation.StopRadius(nav, CloseToCarry()) + 25 ||
                  _nav.RoundingCorner(Environment.TickCount64) ||
                  (_nav.Grid.Ready && !_nav.Grid.Clear(GridPoint.From(playerPosition), GridPoint.From(leaderPosition))));
 
