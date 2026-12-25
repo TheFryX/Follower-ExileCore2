@@ -56,6 +56,7 @@ public partial class Follower
 
     private void ResetMovement(bool area = false)
     {
+        ResetCull(area);
         ReleaseMovementKeyNow();
         ReleaseDodgeSprintKeyNow();
         _steeringTarget = Vector3.Zero;

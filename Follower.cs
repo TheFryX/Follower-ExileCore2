@@ -168,6 +168,7 @@ private Random random = new Random();
         base.DrawSettings();
         DrawBannerBindings();
         DrawLinkBinding();
+        DrawCullBinding();
         DrawTradeDumpIgnoredCellsSettings();
 
         // DrawSettings can be opened before the plugin has been initialized/enabled.
@@ -472,9 +473,10 @@ private Random random = new Random();
         }
     }
 
-    internal void ReleaseAllPluginInputsNow(bool force = false, string reason = "Follower.InputScheduler.ReleaseAllPluginInputsNow")
+    internal void ReleaseAllPluginInputsNow(bool force = false, string reason = "Follower.InputScheduler.ReleaseAllPluginInputsNow", bool keepCull = false)
     {
         using var __profileScope = ProfileScope(reason);
+        if (!keepCull || force) ReleaseCull();
         ReleaseMovementKeyNow(force);
         ReleaseDodgeSprintKeyNow();
         if (force) ReleaseEscapeKeyNow();
@@ -856,6 +858,7 @@ private Random random = new Random();
 
     public override void Render()
     {
+        bool keepCull = false;
         var __renderProfileStart = _spikeProfiler?.Begin("Render.Total") ?? 0L;
         try
         {
@@ -1009,7 +1012,7 @@ private Random random = new Random();
                 using var reviveProfile = ProfileScope("Follower.Revive.Scan");
                 if (TryStartRevive()) return;
             }
-            if (!DecisionDue()) return;
+            if (!DecisionDue()) { keepCull = true; return; }
             var nav = Settings.Navigation;
             var __leaderLookupProfileStart = ProfileBegin("Follower.Target.GetFollowingTarget");
             try { _followTarget = GetFollowingTarget(); }
@@ -1084,6 +1087,7 @@ private Random random = new Random();
                 TickLink(playerPosition);
                 if (_followTarget != null && Environment.TickCount64 >= _linkInputUntil)
                     TickBanners(playerPosition, leaderPosition);
+                if (_followTarget != null) keepCull = TickCull(playerPosition);
             }
 
             if (portalActive || _followTarget == null)
@@ -1261,7 +1265,7 @@ private Random random = new Random();
             if (_tasks.Count == 0)
             {
                 if (_followTarget == null) SetRuntimeStatus("Waiting", "Leader not visible");
-                ReleaseAllPluginInputsNow(reason: "Follower.NoTasks.Release");
+                ReleaseAllPluginInputsNow(reason: "Follower.NoTasks.Release", keepCull: keepCull);
             }
 
             //We have our tasks, now we need to perform in game logic with them.
@@ -1281,7 +1285,7 @@ private Random random = new Random();
                     else
                     {
                         _lastPlayerPosition = GameController.Player.Pos;
-                        ReleaseAllPluginInputsNow(reason: "Follower.TaskListEmpty.Release");
+                        ReleaseAllPluginInputsNow(reason: "Follower.TaskListEmpty.Release", keepCull: keepCull);
                         return;
     }
                 }
@@ -1512,11 +1516,13 @@ private Random random = new Random();
         }
         catch
         {
+            keepCull = false;
             EndRevive();
             throw;
         }
         finally
         {
+            if (!keepCull || Environment.TickCount64 >= _cullDeadline) ReleaseCull();
             DrawRuntimeOverlaySafe();
             if (_navLeader != 0 && !GameController.IsLoading && GameController.Player != null) DrawNavigation();
             _spikeProfiler?.End("Render.Total", __renderProfileStart);
@@ -1544,7 +1550,9 @@ private Random random = new Random();
             bool showDebug = Settings.Debug.ShowRuntimeOverlay.Value;
             var link = Settings.BuffsFollower?.Links;
             bool showLink = link?.Holyflame.Value == true && (link.ShowStatus.Value || showDebug);
-            if (!showBanner && !showDebug && !showLink)
+            var cull = Settings.BuffsFollower?.Culling;
+            bool showCull = cull?.Enabled.Value == true && (cull.ShowStatus.Value || showDebug);
+            if (!showBanner && !showDebug && !showLink && !showCull)
                 return;
 
             var x = Settings.Debug.RuntimeOverlayX.Value;
@@ -1561,6 +1569,7 @@ private Random random = new Random();
                     ? "Waiting for follow / leader" : _bannerStatus));
             if (showBanner) DrawPartyCoverage(banner, DrawLine);
             if (showLink) DrawLinkCoverage(DrawLine);
+            if (showCull) DrawCullStatus(DrawLine);
             if (!showDebug) return;
             DrawLine($"Follower mode: {_runtimeMode}");
             if (!string.IsNullOrWhiteSpace(_runtimeDetail)) DrawLine($"Detail: {_runtimeDetail}");

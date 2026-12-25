@@ -835,6 +835,43 @@ public class FollowerBuffSettings
     [Menu("Link Support")]
     [Submenu(CollapsedByDefault = true)]
     public LinkSupportSettings Links { get; set; } = new();
+
+    [Menu("Culling Strike")]
+    [Submenu(CollapsedByDefault = true)]
+    public CullingSettings Culling { get; set; } = new();
+}
+
+[Submenu(CollapsedByDefault = true)]
+public class CullingSettings
+{
+    [Menu("Whirling Blades", "Use the attack in combat near the Carry. Requires Follow and a source of Culling Strike on your build.")]
+    public ToggleNode Enabled { get; set; } = new(false);
+
+    [Menu("Carry name", "Leave blank to use General > Leader name. Otherwise enter a party character name. Movement still follows the leader.")]
+    public TextNode Carry { get; set; } = new("");
+
+    [Menu("Auto key from skill bar", "Read the active Whirling Blades binding. Use an unmodified keyboard key separate from Move and sprint.")]
+    public ToggleNode AutoKey { get; set; } = new(true);
+
+    [Menu("Whirling Blades manual key", "Used with automatic binding off. Must match the active bar.")]
+    public HotkeyNodeV2 Key { get; set; } = new(Keys.R) { AllowControllerKeys = false };
+
+    [Menu("Rare monsters")]
+    public ToggleNode Rares { get; set; } = new(true);
+    [Menu("Unique monsters")]
+    public ToggleNode Uniques { get; set; } = new(true);
+    [Menu("Normal and magic monsters", "Disable if the build only culls rare and unique enemies.")]
+    public ToggleNode Packs { get; set; } = new(true);
+
+    [Menu("Enemy distance", "World units around the follower. Does not chase enemies or steer the cursor.")]
+    public RangeNode<int> Radius { get; set; } = new(200, 50, 500);
+    [Menu("Maximum distance to Carry", "World units. Stop attacking while catching up.")]
+    public RangeNode<int> CarryRange { get; set; } = new(600, 100, 1500);
+    [Menu("Use nearby damage as fallback", "If Core misses the Carry's attack, also allow recent enemy life loss near the Carry. Other party members can cause that damage.")]
+    public ToggleNode DamageFallback { get; set; } = new(true);
+    [Menu("Show culling status", "Show detected key, thresholds, selected rarity and combat state.")]
+    public ToggleNode ShowStatus { get; set; } = new(false);
+
 }
 
 [Submenu(CollapsedByDefault = true)]
