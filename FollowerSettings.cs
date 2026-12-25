@@ -842,10 +842,32 @@ public class FollowerBuffSettings
 }
 
 [Submenu(CollapsedByDefault = true)]
+public class SpecialAttackSettings
+{
+    [Menu("Sync with Carry", "Override monster checks, life thresholds and damage fallback. Hold your attack only during selected Carry skills. Requires Enable attacks and Follow.")]
+    public ToggleNode Enabled { get; set; } = new(false);
+
+    [Menu("Cyclone")]
+    public ToggleNode Cyclone { get; set; } = new(true);
+    [Menu("Eviscerate")]
+    public ToggleNode Eviscerate { get; set; } = new(true);
+
+    [Menu("Use another attack", "Off uses the existing Whirling Blades binding. On uses an attack on the active bar at the key below. Choose an attack usable while moving.")]
+    public ToggleNode Custom { get; set; } = new(false);
+
+    [Menu("Attack key", "Only used for another attack. Use a dedicated keyboard key without modifiers.")]
+    public HotkeyNodeV2 Key { get; set; } = new(Keys.None) { AllowControllerKeys = false };
+}
+
+[Submenu(CollapsedByDefault = true)]
 public class CullingSettings
 {
-    [Menu("Whirling Blades", "Use the attack in combat near the Carry. Requires Follow and a source of Culling Strike on your build.")]
+    [Menu("Enable attacks (Whirling Blades)", "Master switch for Culling Strike and Special. Requires Follow.")]
     public ToggleNode Enabled { get; set; } = new(false);
+
+    [Menu("Special | Carry skills")]
+    [Submenu(CollapsedByDefault = true)]
+    public SpecialAttackSettings Special { get; set; } = new();
 
     [Menu("Carry name", "Leave blank to use General > Leader name. Otherwise enter a party character name. Movement still follows the leader.")]
     public TextNode Carry { get; set; } = new("");

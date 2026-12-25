@@ -113,6 +113,68 @@ internal sealed class CullCombat
 }
 
 
+internal enum CarryTrigger { None, Cyclone, Eviscerate }
+
+internal sealed class CarrySync
+{
+    internal static CarryTrigger Identify(string name, string internalName)
+    {
+        // Prefer the granted effect. In particular "cyclone" by itself can be a different skill.
+        return name switch
+        {
+            "CyclonePlayer" or "cyclone_channelled" => CarryTrigger.Cyclone,
+            "EvisceratePlayer" or "eviscerate" => CarryTrigger.Eviscerate,
+            null or "" or "Cyclone" or "Eviscerate" => internalName switch
+            {
+                "cyclone_channelled" => CarryTrigger.Cyclone,
+                "eviscerate" => CarryTrigger.Eviscerate,
+                _ => CarryTrigger.None
+            },
+            _ => CarryTrigger.None
+        };
+    }
+
+    private uint _carry;
+    private long _lastMatch;
+
+    internal static bool ValidAttack(string name, bool isAttack) => isAttack &&
+        !string.IsNullOrEmpty(name) && name is not ("Move" or "DodgeRoll" or "DodgeRollPlayer" or "WeaponSwap" or "Interaction");
+    internal CarryTrigger Trigger { get; private set; }
+
+    internal void Reset()
+    {
+        _carry = 0;
+        Trigger = CarryTrigger.None;
+        _lastMatch = 0;
+    }
+
+    internal bool Update(uint carry, long now, bool usingSkill, string name, string internalName,
+        bool cyclone, bool eviscerate, bool held)
+    {
+        if (carry == 0 || carry != _carry) Reset();
+        if (carry == 0) return false;
+        _carry = carry;
+        var current = usingSkill ? Identify(name, internalName) : CarryTrigger.None;
+        bool Enabled(CarryTrigger id) => id == CarryTrigger.Cyclone && cyclone ||
+            id == CarryTrigger.Eviscerate && eviscerate;
+
+        if (Enabled(current))
+        {
+            Trigger = current;
+            _lastMatch = now;
+            return true;
+        }
+
+        // Bridge one short animation gap only for a key we already own.
+        // Never start from a stale skill on the bar, movement or an unrelated action.
+        if (held && Enabled(Trigger) && now - _lastMatch <= 95 &&
+            (!usingSkill || (string.IsNullOrEmpty(name) && string.IsNullOrEmpty(internalName)) || name == "Move"))
+            return true;
+        Trigger = CarryTrigger.None;
+        return false;
+    }
+}
+
 // Bound failed inputs even when the game repeatedly reports a ready skill.
 // Rearm after a quiet interval, a binding change or a new area.
 internal sealed class CullInputGuard

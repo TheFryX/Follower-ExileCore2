@@ -13,6 +13,14 @@ namespace Follower;
 public partial class Follower
 {
     private readonly CullCombat _cull = new();
+    private readonly CarrySync _sync = new();
+    private bool _syncMode, _customMode;
+    private Keys _customKey;
+    private string _boundAttack;
+    private uint _syncOwner;
+    private int _cycloneStarts, _eviscerateStarts;
+    private long _nextSyncBar;
+    private string _seenCarrySkill;
     private readonly CullInputGuard _cullGuard = new();
     private Keys _observedKey;
     private long _bindingSince, _nextIdleScan;
@@ -53,6 +61,10 @@ public partial class Follower
     {
         ReleaseCull();
         _cull.Reset();
+        _sync.Reset();
+        _syncOwner = 0;
+        _nextSyncBar = 0;
+        _seenCarrySkill = null;
         _cullTarget = _otherCarry = null;
         _nextIdleScan = 0;
         _cullCursor = 0;
@@ -63,6 +75,8 @@ public partial class Follower
             _cullGuard.Reset();
             _earlyStarts = _directStarts = _bridges = 0;
             _earlyRare = _earlyUnique = 0;
+            _cycloneStarts = _eviscerateStarts = 0;
+            _boundAttack = null;
             _nextSourceRead = 0;
             _cullSource = "";
             _observedKey = Keys.None;
@@ -102,12 +116,17 @@ public partial class Follower
         Span<Keys> mapped = stackalloc Keys[13];
         if (!BannerBindings.Read(state.ShortcutSettings?.Shortcuts, mapped)) return null;
         var g = Settings.General;
+        var special = cfg.Special;
+        bool custom = special?.Enabled.Value == true && special.Custom.Value;
         for (int i = 0; i < Math.Min(mapped.Length, skills.Count); ++i)
         {
             var binding = mapped[i];
-            if (binding == Keys.None || (!cfg.AutoKey.Value && (cfg.Key.Value.Win || cfg.Key.Value.Key != binding))) continue;
+            if (binding == Keys.None) continue;
+            if (custom ? special.Key.Value.Win || special.Key.Value.Key != binding :
+                !cfg.AutoKey.Value && (cfg.Key.Value.Win || cfg.Key.Value.Key != binding)) continue;
             var skill = skills[i]?.Skill;
-            if (skill == null || skill.Id == 0 || skill.SkillSlotIndex != i ||
+            if (skill == null || skill.Id == 0 || skill.SkillSlotIndex != i) continue;
+            if (custom ? !CarrySync.ValidAttack(skill.Name, skill.IsAttack) :
                 !(CullCombat.Skill(skill.Name) || CullCombat.Skill(skill.InternalName))) continue;
             if (!BannerBindings.Safe(binding, i, (1 << mapped.Length) - 1, mapped, g.MovementKey.Value,
                 g.IsSprintEnabled.Value ? g.DodgeSprintKey.Value : Keys.None, g.ToggleFollower.Value, g.PanicPauseHotkey.Value)) continue;
@@ -199,17 +218,48 @@ public partial class Follower
         if (clear)
         {
             _cull.Reset();
+            _sync.Reset();
+            _seenCarrySkill = null;
             _cullTarget = null;
         }
         _cullStatus = reason;
         return false;
     }
 
-    private static bool UsingBlades(Entity me)
+    private bool UsingAttack(Entity me)
     {
         var self = me.GetComponent<Actor>();
-        return self != null && (self.Action & ActionFlags.UsingAbility) != 0 &&
-            CullCombat.Skill(self.CurrentAction?.Skill?.Name);
+        if (self == null || (self.Action & ActionFlags.UsingAbility) == 0) return false;
+        var name = self.CurrentAction?.Skill?.Name;
+        return _customMode ? name != null && name == _boundAttack : CullCombat.Skill(name);
+    }
+
+    private void SelectAttackMode(CullingSettings cfg)
+    {
+        var special = cfg.Special;
+        bool sync = special?.Enabled.Value == true;
+        bool custom = sync && special.Custom.Value;
+        Keys key = custom ? special.Key.Value.Key : Keys.None;
+        if (_syncMode == sync && _customMode == custom && _customKey == key) return;
+        ResetCull(true);
+        _syncMode = sync;
+        _customMode = custom;
+        _customKey = key;
+        _nextCullPreview = 0;
+    }
+
+    // Only read the binding occasionally while waiting. The start and hold paths
+    // validate it again on every decision, including after a weapon swap.
+    private void PrimeSyncBar(CullingSettings cfg, long now)
+    {
+        if (now < _nextSyncBar) return;
+        _nextSyncBar = now + 300;
+        var skill = ReadCullBar(cfg, out var key);
+        string name = skill?.Name;
+        if (_observedKey == key && _boundAttack == name) return;
+        _observedKey = key;
+        _boundAttack = name;
+        _bindingSince = now;
     }
 
     private bool TickCull(Vector3 player)
@@ -220,6 +270,7 @@ public partial class Follower
             if (_lastCullTick != 0) ResetCull();
             return false;
         }
+        SelectAttackMode(cfg);
         long now = Environment.TickCount64;
         if (now < _nextCullCheck) return _heldCull != Keys.None && now >= _linkInputUntil && now >= _nextLinkInput;
         using var scope = ProfileScope("Follower.Buffs.Culling");
@@ -239,8 +290,8 @@ public partial class Follower
                 LinkBuffs(me, me.Id) is LinkState.Grace or LinkState.Unavailable)
                 return PauseCull("Grace, UI or interaction", true);
 
-            bool usingBlades = (_heldCull != Keys.None || _cullGuard.Awaiting(now)) && UsingBlades(me);
-            if (usingBlades && _cullGuard.Awaiting(now)) _cullGuard.Confirm(now);
+            bool usingAttack = (_heldCull != Keys.None || _cullGuard.Awaiting(now)) && UsingAttack(me);
+            if (usingAttack && _cullGuard.Awaiting(now)) _cullGuard.Confirm(now);
             var carry = ResolveCarry(cfg, now);
             if (carry == null || carry.Id == me.Id) return PauseCull("Waiting for Carry", true);
             var pos = carry.Pos;
@@ -248,8 +299,29 @@ public partial class Follower
                 return PauseCull("Carry out of range", true);
             var actor = carry.GetComponent<Actor>();
             if (actor == null) return PauseCull("Waiting for Carry action", true);
-            bool usingSkill = (actor.Action & ActionFlags.UsingAbility) != 0;
+            var flags = actor.Action;
+            bool usingSkill = (flags & ActionFlags.UsingAbility) != 0;
             var action = usingSkill ? actor.CurrentAction?.Skill : null;
+            if (_syncMode)
+            {
+                if (_syncOwner != 0 && _syncOwner != carry.Id)
+                {
+                    _syncOwner = 0;
+                    return PauseCull("Carry changed", true);
+                }
+                _syncOwner = carry.Id;
+                var special = cfg.Special;
+                if ((flags & ActionFlags.DodgeRoll) != 0) return PauseCull("Carry dodging", true);
+                _seenCarrySkill = action?.Name;
+                if (!_sync.Update(carry.Id, now, usingSkill, _seenCarrySkill, action?.InternalName,
+                    special.Cyclone.Value, special.Eviscerate.Value, _heldCull != Keys.None))
+                {
+                    if (_heldCull == Keys.None) PrimeSyncBar(cfg, now);
+                    return PauseCull(!special.Cyclone.Value && !special.Eviscerate.Value
+                        ? "Select a Carry skill" : "Waiting for selected skill");
+                }
+                return HoldAttack(cfg, me, now, usingAttack, true);
+            }
             _cull.Track(carry.Id, now, CullCombat.Offensive(usingSkill, actor.isAttacking,
                 action?.IsAttack == true || action?.IsSpell == true, action?.Name));
             if (_heldCull != Keys.None) _cull.OwnAttack(now);
@@ -279,58 +351,74 @@ public partial class Follower
                 _cullTarget = null;
                 return PauseCull("No damage progress");
             }
-            var skill = ReadCullBar(cfg, out var key);
-            if (skill == null || key != _observedKey) { _cullSource = ""; _nextSourceRead = 0; }
-            if (skill == null || (_heldCull != Keys.None && key != _heldCull) ||
-                !BannerBindings.CanPress(key, _movementKeyDownByPlugin ? _heldMoveKey : Keys.None, _heldSprintKey))
-                return PauseCull("Check Whirling Blades binding");
-            if (cfg.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value)
-                ReadCullSource(me, skill, now);
-            var life = me.GetComponent<Life>();
-            if (life == null || !LinkSupport.HasMana(life.CurMana, skill.Cost) || !skill.CanBeUsedWithWeapon)
-                return PauseCull("Check mana / weapon");
-            if (key != _observedKey)
-            {
-                _observedKey = key;
-                _bindingSince = now;
-                return PauseCull("Checking binding");
-            }
-            if (now - _bindingSince < 30) return PauseCull("Checking binding");
-            if (!_cullGuard.Allow(now, (int)key, _heldCull != Keys.None)) return PauseCull("No skill response / check key");
-            if (_heldCull == Keys.None)
-            {
-                if (now < _nextCullStart || Input.IsKeyDown(key) || !skill.CanBeUsed || !skill.AllowedToCast ||
-                    skill.IsOnCooldown || GameController.IsLoading || !GameController.Window.IsForeground())
-                    return PauseCull("Waiting for skill");
-                _heldCull = key;
-                _cullGuard.Started(now);
-                if (_earlyTarget)
-                {
-                    ++_earlyStarts;
-                    if (_candidateRarity == (int)MonsterRarity.Rare) ++_earlyRare;
-                    if (_candidateRarity == (int)MonsterRarity.Unique) ++_earlyUnique;
-                }
-                if (_cull.Direct(now)) ++_directStarts;
-                Input.KeyDown(key);
-            }
-            else
-            {
-                if (!_cullGuard.Continue(now, usingBlades))
-                    return PauseCull("Whirling Blades not confirmed");
-            }
-            _cull.OwnAttack(now);
-            _cullDeadline = now + 220;
-            if (!found && !_bridging) ++_bridges;
-            _bridging = !found;
-            _cullStatus = !found ? "Between targets" : _earlyTarget ? "Early attack" :
-                _cull.Direct(now) ? "Carry attacking" : "Nearby damage";
-            return true;
+            return HoldAttack(cfg, me, now, usingAttack, found);
         }
         catch (Exception ex)
         {
             _nextCullCheck = now + 250;
             return PauseCull("Read failed: " + ex.GetType().Name, true);
         }
+    }
+
+    private bool HoldAttack(CullingSettings cfg, Entity me, long now, bool usingAttack, bool found)
+    {
+        var skill = ReadCullBar(cfg, out var key);
+        if (skill == null || key != _observedKey) { _cullSource = ""; _nextSourceRead = 0; }
+        if (skill == null || (_heldCull != Keys.None && (key != _heldCull || (_customMode && skill.Name != _boundAttack))) ||
+            !BannerBindings.CanPress(key, _movementKeyDownByPlugin ? _heldMoveKey : Keys.None, _heldSprintKey))
+            return PauseCull(_customMode ? "Check attack key / active bar" : "Check Whirling Blades binding");
+        if (!_syncMode && (cfg.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value))
+            ReadCullSource(me, skill, now);
+        var life = me.GetComponent<Life>();
+        if (life == null || !LinkSupport.HasMana(life.CurMana, skill.Cost) || !skill.CanBeUsedWithWeapon)
+            return PauseCull("Check mana / weapon");
+        if (key != _observedKey || (_customMode && skill.Name != _boundAttack))
+        {
+            _observedKey = key;
+            _boundAttack = skill.Name;
+            _bindingSince = now;
+            return PauseCull("Checking binding");
+        }
+        if (now - _bindingSince < 30) return PauseCull("Checking binding");
+        if (!_cullGuard.Allow(now, (int)key, _heldCull != Keys.None)) return PauseCull("No skill response / check key");
+        if (_heldCull == Keys.None)
+        {
+            if (now < _nextCullStart || Input.IsKeyDown(key) || !skill.CanBeUsed || !skill.AllowedToCast ||
+                skill.IsOnCooldown || GameController.IsLoading || !GameController.Window.IsForeground())
+                return PauseCull("Waiting for skill");
+            _heldCull = key;
+            _cullGuard.Started(now);
+            if (_syncMode)
+            {
+                if (_sync.Trigger == CarryTrigger.Cyclone) ++_cycloneStarts;
+                else ++_eviscerateStarts;
+            }
+            else if (_earlyTarget)
+            {
+                ++_earlyStarts;
+                if (_candidateRarity == (int)MonsterRarity.Rare) ++_earlyRare;
+                if (_candidateRarity == (int)MonsterRarity.Unique) ++_earlyUnique;
+            }
+            if (!_syncMode && _cull.Direct(now)) ++_directStarts;
+            Input.KeyDown(key);
+        }
+        else
+        {
+            if (!_cullGuard.Continue(now, usingAttack))
+                return PauseCull("Attack not confirmed");
+        }
+        _cullDeadline = now + 220;
+        if (_syncMode)
+        {
+            _cullStatus = _sync.Trigger == CarryTrigger.Cyclone ? "Holding | Cyclone" : "Holding | Eviscerate";
+            return true;
+        }
+        _cull.OwnAttack(now);
+        if (!found && !_bridging) ++_bridges;
+        _bridging = !found;
+        _cullStatus = !found ? "Between targets" : _earlyTarget ? "Early attack" :
+            _cull.Direct(now) ? "Carry attacking" : "Nearby damage";
+        return true;
     }
 
     private void DrawCullBinding()
@@ -347,9 +435,15 @@ public partial class Follower
                 if (GameController?.InGame == true && !GameController.IsLoading)
                 {
                     var skill = ReadCullBar(cfg, out var key);
-                    ReadCullSource(GameController.Player, skill, now);
-                    _cullPreview = skill == null ? "Check Whirling Blades binding" :
-                        $"{key} | {Thresholds(GameController.Player)} | {_cullSource}";
+                    if (cfg.Special?.Enabled.Value == true)
+                        _cullPreview = skill == null ? "Special | Check attack binding" :
+                            $"Special | {key} {skill.Name} | Monster and HP checks off";
+                    else
+                    {
+                        ReadCullSource(GameController.Player, skill, now);
+                        _cullPreview = skill == null ? "Check Whirling Blades binding" :
+                            $"{key} | {Thresholds(GameController.Player)} | {_cullSource}";
+                    }
                 }
             }
             catch { _cullPreview = "Skill bar unavailable"; }
@@ -360,6 +454,13 @@ public partial class Follower
     private void DrawCullStatus(Action<string> draw)
     {
         if (Environment.TickCount64 - _lastCullTick > 500) { draw("Culling | Waiting for Follow / leader"); return; }
+        if (_syncMode)
+        {
+            draw($"Special | {_observedKey} | {_cullStatus}");
+            draw($"Carry: {_seenCarrySkill ?? "-"} | Cyclone {_cycloneStarts} | Eviscerate {_eviscerateStarts}");
+            draw($"Attack observed | {_cullGuard.Confirmations}/{_cullGuard.Attempts}");
+            return;
+        }
         draw($"Culling | {_observedKey} | {_cullStatus} | {_cullTarget?.Rarity}");
         if (_cullLimits.Normal > 0)
         {
