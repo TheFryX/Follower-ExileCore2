@@ -38,9 +38,27 @@ internal sealed class CullCombat
     private long _lastCandidate;
 
     // Begin the animation while the target is still alive. The game still decides the kill.
-    internal static bool Eligible(int rarity, int hp, int max, int limit, bool early, bool active) =>
-        CullThresholds.InRange(hp, max, limit) ||
-        (early && active && rarity is 0 or 1 && limit > 0 && hp > 0 && max >= hp);
+    internal static int StartAt(int rarity, int limit, bool early, int rare, int unique)
+    {
+        if (limit is <= 0 or > 100) return 0;
+        return rarity switch
+        {
+            0 or 1 => early ? 100 : limit,
+            2 => Math.Clamp(rare, limit, 100),
+            3 => Math.Clamp(unique, limit, 100),
+            _ => 0
+        };
+    }
+
+    internal static bool Eligible(int rarity, int hp, int max, int limit, bool early, bool active,
+        int rare = 0, int unique = 0) =>
+        CullThresholds.InRange(hp, max, StartAt(rarity, limit, early && active,
+            active ? rare : 0, active ? unique : 0));
+
+    internal static string Source(bool general, bool rareUnique, bool cannotKill) =>
+        cannotKill ? "Hits cannot kill" :
+        general ? "General cull detected" :
+        rareUnique ? "Rare/unique detected | Pack cull unconfirmed" : "Cull source unconfirmed";
 
     internal bool Sustain(long now, bool found, bool held, bool fallback)
     {

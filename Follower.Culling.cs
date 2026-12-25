@@ -26,6 +26,9 @@ public partial class Follower
     private long _nextCullPreview;
 
     private int _earlyStarts, _directStarts, _bridges;
+    private int _earlyRare, _earlyUnique, _candidateRarity;
+    private long _nextSourceRead;
+    private string _cullSource = "";
     private bool _bridging, _earlyTarget;
     private bool CloseToCarry()
     {
@@ -59,6 +62,9 @@ public partial class Follower
         {
             _cullGuard.Reset();
             _earlyStarts = _directStarts = _bridges = 0;
+            _earlyRare = _earlyUnique = 0;
+            _nextSourceRead = 0;
+            _cullSource = "";
             _observedKey = Keys.None;
             _cullLimits = default;
         }
@@ -120,6 +126,25 @@ public partial class Follower
             Read(GameStat.DisplayCullUniqueLifePctThreshold));
     }
 
+    // The client labels kill_enemy_on_hit_if_under_10%_life as generic Culling Strike.
+    // Display thresholds describe life limits, not whether a skill grants culling.
+    private void ReadCullSource(Entity me, ActorSkill skill, long now)
+    {
+        if (skill == null) { _cullSource = ""; _nextSourceRead = 0; return; }
+        if (now < _nextSourceRead) return;
+        _nextSourceRead = now + 1000;
+        try
+        {
+            var playerStats = me.Stats;
+            var skillStats = skill.Stats;
+            bool Has(GameStat stat) => playerStats?.GetValueOrDefault(stat) > 0 ||
+                skillStats?.GetValueOrDefault(stat) > 0;
+            _cullSource = CullCombat.Source(Has(GameStat.KillEnemyOnHitIfUnder10PctLife),
+                Has(GameStat.CullingStrikeVsRareOrUniqueEnemy), Has(GameStat.CannotKillEnemiesWithHits));
+        }
+        catch { _cullSource = "Source unavailable"; }
+    }
+
     private bool CullCandidate(Entity e, Vector3 player, Vector3 carry, CullingSettings cfg, long now, out int hp)
     {
         hp = 0;
@@ -137,7 +162,8 @@ public partial class Follower
         int max = life.MaxHP;
         _cull.Observe(e.Id, hp, max, now);
         if (!CullCombat.Eligible(rarity, hp, max, limit, cfg.EarlyPacks.Value,
-            _cull.Active(now, cfg.DamageFallback.Value))) return false;
+            _cull.Active(now, cfg.DamageFallback.Value), cfg.RareStartHp.Value, cfg.UniqueStartHp.Value)) return false;
+        _candidateRarity = rarity;
         _earlyTarget = !CullThresholds.InRange(hp, max, limit);
         return true;
     }
@@ -254,9 +280,12 @@ public partial class Follower
                 return PauseCull("No damage progress");
             }
             var skill = ReadCullBar(cfg, out var key);
+            if (skill == null || key != _observedKey) { _cullSource = ""; _nextSourceRead = 0; }
             if (skill == null || (_heldCull != Keys.None && key != _heldCull) ||
                 !BannerBindings.CanPress(key, _movementKeyDownByPlugin ? _heldMoveKey : Keys.None, _heldSprintKey))
                 return PauseCull("Check Whirling Blades binding");
+            if (cfg.ShowStatus.Value || Settings.Debug.ShowRuntimeOverlay.Value)
+                ReadCullSource(me, skill, now);
             var life = me.GetComponent<Life>();
             if (life == null || !LinkSupport.HasMana(life.CurMana, skill.Cost) || !skill.CanBeUsedWithWeapon)
                 return PauseCull("Check mana / weapon");
@@ -275,7 +304,12 @@ public partial class Follower
                     return PauseCull("Waiting for skill");
                 _heldCull = key;
                 _cullGuard.Started(now);
-                if (_earlyTarget) ++_earlyStarts;
+                if (_earlyTarget)
+                {
+                    ++_earlyStarts;
+                    if (_candidateRarity == (int)MonsterRarity.Rare) ++_earlyRare;
+                    if (_candidateRarity == (int)MonsterRarity.Unique) ++_earlyUnique;
+                }
                 if (_cull.Direct(now)) ++_directStarts;
                 Input.KeyDown(key);
             }
@@ -288,7 +322,7 @@ public partial class Follower
             _cullDeadline = now + 220;
             if (!found && !_bridging) ++_bridges;
             _bridging = !found;
-            _cullStatus = !found ? "Between targets" : _earlyTarget ? "Early pack attack" :
+            _cullStatus = !found ? "Between targets" : _earlyTarget ? "Early attack" :
                 _cull.Direct(now) ? "Carry attacking" : "Nearby damage";
             return true;
         }
@@ -313,7 +347,9 @@ public partial class Follower
                 if (GameController?.InGame == true && !GameController.IsLoading)
                 {
                     var skill = ReadCullBar(cfg, out var key);
-                    _cullPreview = skill == null ? "Check Whirling Blades binding" : $"{key} | {Thresholds(GameController.Player)}";
+                    ReadCullSource(GameController.Player, skill, now);
+                    _cullPreview = skill == null ? "Check Whirling Blades binding" :
+                        $"{key} | {Thresholds(GameController.Player)} | {_cullSource}";
                 }
             }
             catch { _cullPreview = "Skill bar unavailable"; }
@@ -325,7 +361,15 @@ public partial class Follower
     {
         if (Environment.TickCount64 - _lastCullTick > 500) { draw("Culling | Waiting for Follow / leader"); return; }
         draw($"Culling | {_observedKey} | {_cullStatus} | {_cullTarget?.Rarity}");
-        if (_cullLimits.Normal > 0) draw(_cullLimits.ToString());
+        if (_cullLimits.Normal > 0)
+        {
+            var cfg = Settings.BuffsFollower.Culling;
+            string Start(int rarity, bool enabled, int limit) => enabled
+                ? $"{CullCombat.StartAt(rarity, limit, false, cfg.RareStartHp.Value, cfg.UniqueStartHp.Value)}%" : "off";
+            draw($"Cull HP | {_cullLimits}");
+            draw($"Start HP | Rare {Start(2, cfg.Rares.Value, _cullLimits.Rare)} | Unique {Start(3, cfg.Uniques.Value, _cullLimits.Unique)} | Early R/U {_earlyRare}/{_earlyUnique}");
+        }
+        if (_cullSource.Length > 0) draw(_cullSource);
         draw($"Early starts {_earlyStarts} | Carry starts {_directStarts} | Damage starts {_cullGuard.Attempts - _directStarts} | Gaps {_bridges}");
         draw($"Whirl observed after input | {_cullGuard.Confirmations}/{_cullGuard.Attempts} attempts this area");
     }

@@ -858,8 +858,12 @@ public class CullingSettings
 
     [Menu("Rare monsters")]
     public ToggleNode Rares { get; set; } = new(true);
+    [Menu("Rare attack start (% HP)", "Start Whirling Blades early during combat. 0 uses only the actual cull threshold. A higher actual threshold always wins.")]
+    public RangeNode<int> RareStartHp { get; set; } = new(50, 0, 100);
     [Menu("Unique monsters")]
     public ToggleNode Uniques { get; set; } = new(true);
+    [Menu("Unique attack start (% HP)", "Start Whirling Blades early during combat. 0 uses only the actual cull threshold. A higher actual threshold always wins.")]
+    public RangeNode<int> UniqueStartHp { get; set; } = new(50, 0, 100);
     [Menu("Normal and magic monsters", "Disable if the build only culls rare and unique enemies.")]
     public ToggleNode Packs { get; set; } = new(true);
 
